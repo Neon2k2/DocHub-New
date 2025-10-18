@@ -18,7 +18,7 @@ public class CreateLetterTypeRequest
 
     [Required]
     [MaxLength(20)]
-    public string DataSourceType { get; set; } = "Database"; // "Database" or "Excel"
+    public string DataSourceType { get; set; } = "Excel"; // Always Excel now
 
     [Required]
     [MaxLength(20)]
@@ -107,6 +107,7 @@ public class LetterTypeDefinitionDto
     public string DisplayName { get; set; } = string.Empty;
     public string? Description { get; set; }
     public string DataSourceType { get; set; } = string.Empty;
+    public string Department { get; set; } = string.Empty;
     public string? FieldConfiguration { get; set; }
     public string? TableSchema { get; set; }
     public bool IsActive { get; set; }
@@ -136,28 +137,35 @@ public class DynamicFieldDto
 public class DynamicTabDto
 {
     [JsonPropertyName("id")]
+    [Required]
     public string Id { get; set; } = string.Empty;
 
     [JsonPropertyName("name")]
+    [Required]
     public string Name { get; set; } = string.Empty;
 
     [JsonPropertyName("displayName")]
+    [Required]
     public string DisplayName { get; set; } = string.Empty;
 
     [JsonPropertyName("description")]
+    [Required]
     public string Description { get; set; } = string.Empty;
 
     [JsonPropertyName("fields")]
+    [Required]
     public List<DynamicTabFieldDto> Fields { get; set; } = new List<DynamicTabFieldDto>();
 
     [JsonPropertyName("isActive")]
     public bool IsActive { get; set; }
 
     [JsonPropertyName("createdAt")]
+    [Required]
     public DateTime CreatedAt { get; set; }
 
     [JsonPropertyName("dataSource")]
-    public string DataSource { get; set; } = "database";
+    [Required]
+    public string DataSource { get; set; } = "excel";
 
     [JsonPropertyName("hasData")]
     public bool HasData { get; set; }
@@ -210,7 +218,7 @@ public class CreateDynamicTabRequest
     public List<CreateDynamicTabFieldRequest> Fields { get; set; } = new List<CreateDynamicTabFieldRequest>();
 
     [JsonPropertyName("dataSource")]
-    public string DataSource { get; set; } = "database";
+    public string DataSource { get; set; } = "excel";
 }
 
 public class CreateDynamicTabFieldRequest
@@ -256,4 +264,18 @@ public class UpdateDynamicTabRequest
 
     [JsonPropertyName("isActive")]
     public bool? IsActive { get; set; }
+}
+
+public class UpdateEmployeeDataRequest
+{
+    [Required]
+    [JsonPropertyName("employeeId")]
+    public string EmployeeId { get; set; } = string.Empty;
+
+    [Required]
+    [JsonPropertyName("field")]
+    public string Field { get; set; } = string.Empty;
+
+    [JsonPropertyName("value")]
+    public string? Value { get; set; }
 }

@@ -2,6 +2,8 @@ using System.IO.Compression;
 using Microsoft.AspNetCore.Hosting;
 using DocHub.Core.Entities;
 using DocHub.Core.Interfaces;
+using DocHub.Core.Interfaces.Repositories;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using Syncfusion.DocIO.DLS;
 using Syncfusion.DocIORenderer;
@@ -11,10 +13,12 @@ using System.Text.RegularExpressions;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using DocHub.Shared.DTOs.Tabs;
+using System.Data.SqlClient;
 using DocHub.Shared.DTOs.Common;
 using System.Data.Common;
 using DocHub.Infrastructure.Data;
 using DocumentFormat.OpenXml.Packaging;
+using System.Globalization;
 using DocumentFormat.OpenXml.Wordprocessing;
 using DocumentFormat.OpenXml.Drawing;
 using DocumentFormat.OpenXml.Drawing.Pictures;
@@ -24,24 +28,36 @@ namespace DocHub.Application.Services;
 
 public class DynamicLetterGenerationService : IDynamicLetterGenerationService
 {
-    private readonly IDbContext _dbContext;
+    private readonly IDynamicFieldRepository _dynamicFieldRepository;
+    private readonly IFileReferenceRepository _fileReferenceRepository;
     private readonly ISignatureCleanupService _signatureCleanupService;
     private readonly ILogger<DynamicLetterGenerationService> _logger;
     private readonly IRepository<TableSchema> _tableSchemaRepository;
+    private readonly IConfiguration _configuration;
+    private readonly IGeneratedDocumentRepository _generatedDocumentRepository;
+    private readonly IUserRepository _userRepository;
 
     public DynamicLetterGenerationService(
-        IDbContext dbContext,
+        IDynamicFieldRepository dynamicFieldRepository,
+        IFileReferenceRepository fileReferenceRepository,
         ISignatureCleanupService signatureCleanupService,
         ILogger<DynamicLetterGenerationService> logger,
-        IRepository<TableSchema> tableSchemaRepository)
+        IRepository<TableSchema> tableSchemaRepository,
+        IConfiguration configuration,
+        IGeneratedDocumentRepository generatedDocumentRepository,
+        IUserRepository userRepository)
     {
-        _dbContext = dbContext;
+        _dynamicFieldRepository = dynamicFieldRepository;
+        _fileReferenceRepository = fileReferenceRepository;
         _signatureCleanupService = signatureCleanupService;
         _logger = logger;
         _tableSchemaRepository = tableSchemaRepository;
+        _configuration = configuration;
+        _generatedDocumentRepository = generatedDocumentRepository;
+        _userRepository = userRepository;
     }
 
-    public async Task<byte[]> GenerateLetterAsync(DynamicTabDto tab, EmployeeDto employee, DocumentTemplate template, string? signaturePath = null, Dictionary<string, object>? employeeData = null)
+    public async Task<byte[]> GenerateLetterAsync(DynamicTabDto tab, EmployeeDto employee, DocumentTemplate template, string? signaturePath = null, Dictionary<string, object>? employeeData = null, bool storeInDatabase = true)
     {
         try
         {
@@ -74,7 +90,18 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
             // Process the template
             var letterBytes = await ProcessTemplate(templateBytes, placeholderMap, signaturePath);
 
-            _logger.LogInformation("Letter generated successfully for employee: {EmployeeId}", employee.Id);
+            // Store the generated letter in the database (skip for previews)
+            if (storeInDatabase)
+            {
+                var signatureId = await GetSignatureIdFromPath(signaturePath);
+                await StoreGeneratedLetter(tab, employee, template, signatureId, letterBytes, employeeDataDict);
+                _logger.LogInformation("Letter generated and stored successfully for employee: {EmployeeId}", employee.Id);
+            }
+            else
+            {
+                _logger.LogInformation("Letter generated (preview mode - not stored) for employee: {EmployeeId}", employee.Id);
+            }
+
             return letterBytes;
         }
         catch (Exception ex)
@@ -88,35 +115,65 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
     {
         try
         {
+            _logger.LogInformation("🔍 [ZIP-GENERATION] Starting ZIP generation for {Count} employees in tab: {TabId}", employees.Count, tab.Id);
+            
             using var zipStream = new MemoryStream();
             using (var archive = new ZipArchive(zipStream, ZipArchiveMode.Create, true))
             {
+                var successCount = 0;
+                var failureCount = 0;
+                
                 foreach (var (employee, template) in employees)
                 {
                     try
                     {
-                        var letterBytes = await GenerateLetterAsync(tab, employee, template, signaturePath, null);
+                        _logger.LogInformation("🔍 [ZIP-GENERATION] Generating letter for employee: {EmployeeId}", employee.EmployeeId);
+                        
+                        // Get employee dynamic data for placeholder replacement
+                        var employeeData = employee.DynamicFields ?? new Dictionary<string, object>();
+                        
+                        _logger.LogInformation("🔍 [ZIP-GENERATION] Employee.DynamicFields has {Count} entries", employeeData.Count);
+                        if (employeeData.Any())
+                        {
+                            _logger.LogInformation("🔍 [ZIP-GENERATION] Employee.DynamicFields keys: {Keys}", string.Join(", ", employeeData.Keys));
+                            _logger.LogInformation("🔍 [ZIP-GENERATION] Employee.DynamicFields full data: {Data}", 
+                                System.Text.Json.JsonSerializer.Serialize(employeeData, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                        }
+                        else
+                        {
+                            _logger.LogWarning("⚠️ [ZIP-GENERATION] Employee.DynamicFields is EMPTY! Will fetch from database instead.");
+                        }
+                        
+                        // Generate letter WITH database storage (storeInDatabase = true)
+                        var letterBytes = await GenerateLetterAsync(tab, employee, template, signaturePath, employeeData, storeInDatabase: true);
                         var fileName = $"{employee.EmployeeId}_{tab.Name.Replace(" ", "_")}.docx";
                         var entry = archive.CreateEntry(fileName);
 
                         using var entryStream = entry.Open();
                         entryStream.Write(letterBytes, 0, letterBytes.Length);
+                        
+                        successCount++;
+                        _logger.LogInformation("✅ [ZIP-GENERATION] Successfully generated letter for employee: {EmployeeId}", employee.EmployeeId);
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogError(ex, "Error generating letter for employee: {EmployeeId}", employee.Id);
+                        failureCount++;
+                        _logger.LogError(ex, "❌ [ZIP-GENERATION] Error generating letter for employee: {EmployeeId}", employee.Id);
                         // Continue with other employees
                     }
                 }
+                
+                _logger.LogInformation("✅ [ZIP-GENERATION] Completed: {SuccessCount} successful, {FailureCount} failed", successCount, failureCount);
             }
 
             zipStream.Position = 0;
-            _logger.LogInformation("ZIP file created successfully for {Count} employees", employees.Count);
-            return zipStream.ToArray();
+            var zipBytes = zipStream.ToArray();
+            _logger.LogInformation("✅ [ZIP-GENERATION] ZIP file created successfully: {Size} bytes for {Count} employees", zipBytes.Length, employees.Count);
+            return zipBytes;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error generating letter ZIP for tab: {TabId}", tab.Id);
+            _logger.LogError(ex, "❌ [ZIP-GENERATION] Error generating letter ZIP for tab: {TabId}", tab.Id);
             throw;
         }
     }
@@ -125,7 +182,10 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
     {
         try
         {
-            var docxBytes = await GenerateLetterAsync(tab, employee, template, signaturePath, employeeData);
+            _logger.LogInformation("Generating PDF preview for employee: {EmployeeId} (preview mode - will not be stored)", employee.Id);
+            
+            // Generate new PDF without storing in database (storeInDatabase = false)
+            var docxBytes = await GenerateLetterAsync(tab, employee, template, signaturePath, employeeData, storeInDatabase: false);
             var pdfBytes = ConvertDocxToPdf(docxBytes);
 
             _logger.LogInformation("PDF preview generated successfully for employee: {EmployeeId}", employee.Id);
@@ -137,6 +197,7 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
             return null;
         }
     }
+
 
     public byte[] ConvertDocxToPdf(byte[] docxBytes)
     {
@@ -192,9 +253,10 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
 
     private async Task<List<DynamicField>> GetDynamicFieldsForTab(string tabId)
     {
-        var fields = await _dbContext.DynamicFields
+        var allFields = await _dynamicFieldRepository.GetAllAsync();
+        var fields = allFields
             .Where(f => f.LetterTypeDefinitionId == Guid.Parse(tabId))
-            .ToListAsync();
+            .ToList();
         return fields;
     }
 
@@ -216,7 +278,8 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
             var tableName = tableSchema.TableName;
             var query = $"SELECT * FROM [{tableName}] WHERE [EMP ID] = @EmployeeId";
             
-            using var connection = ((DbContext)_dbContext).Database.GetDbConnection();
+            var connectionString = _configuration.GetConnectionString("DefaultConnection");
+            using var connection = new SqlConnection(connectionString);
             await connection.OpenAsync();
             using var command = connection.CreateCommand();
             command.CommandText = query;
@@ -257,9 +320,11 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
     {
         var placeholderMap = new Dictionary<string, string>();
 
-        _logger.LogInformation("Creating placeholder mapping for employee: {EmployeeId}", employee.EmployeeId);
-        _logger.LogInformation("Available employee data keys: {Keys}", string.Join(", ", employeeData.Keys));
-        _logger.LogInformation("Available field configurations: {Fields}", string.Join(", ", fields.Select(f => f.FieldKey)));
+        _logger.LogInformation("🔍 [PLACEHOLDER-MAPPING] Creating placeholder mapping for employee: {EmployeeId}", employee.EmployeeId);
+        _logger.LogInformation("🔍 [PLACEHOLDER-MAPPING] Employee data: {EmployeeData}", System.Text.Json.JsonSerializer.Serialize(employee, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        _logger.LogInformation("🔍 [PLACEHOLDER-MAPPING] Available employee data keys: {Keys}", string.Join(", ", employeeData.Keys));
+        _logger.LogInformation("🔍 [PLACEHOLDER-MAPPING] Employee data values: {Values}", System.Text.Json.JsonSerializer.Serialize(employeeData, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        _logger.LogInformation("🔍 [PLACEHOLDER-MAPPING] Available field configurations: {Fields}", string.Join(", ", fields.Select(f => f.FieldKey)));
 
         // Map standard employee fields with template-expected names
         placeholderMap["EmpName"] = employee.Name ?? string.Empty;
@@ -270,10 +335,10 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
         
         // Map common template placeholders that might be used
         // These will be overridden by dynamic field mapping below if data is available
-        placeholderMap["DOJ"] = employee.HireDate?.ToString("dd/MM/yyyy") ?? string.Empty;
+        placeholderMap["DOJ"] = employee.HireDate?.ToString("dd-MMM-yyyy") ?? string.Empty;
         placeholderMap["LWD"] = string.Empty; // Will be filled from dynamic data
         placeholderMap["CTC"] = string.Empty; // Will be filled from dynamic data
-        placeholderMap["DateOfJoining"] = employee.HireDate?.ToString("dd/MM/yyyy") ?? string.Empty;
+        placeholderMap["DateOfJoining"] = employee.HireDate?.ToString("dd-MMM-yyyy") ?? string.Empty;
         placeholderMap["LastWorkingDay"] = string.Empty; // Will be filled from dynamic data
         placeholderMap["Salary"] = string.Empty; // Will be filled from dynamic data
 
@@ -282,97 +347,209 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
         {
             var fieldKey = field.FieldKey ?? string.Empty;
             
-            // Try to find the data using the field name first
-            if (employeeData.TryGetValue(field.FieldName ?? string.Empty, out var value))
+            // Try multiple naming variations to find the data
+            var possibleKeys = new[]
             {
-                placeholderMap[fieldKey] = value?.ToString() ?? string.Empty;
-                _logger.LogInformation("Mapped field {FieldKey} from {FieldName} to value: {Value}", fieldKey, field.FieldName, value);
+                field.DisplayName?.Trim(),        // Frontend uses DisplayName as key
+                field.FieldName?.Trim(),         // Database might use FieldName
+                field.FieldKey?.Trim(),          // Or FieldKey
+                field.DisplayName?.Replace(" ", "").Replace(".", "").Replace("_", ""), // Normalized DisplayName
+                field.FieldKey?.Replace("_", " ").Replace(".", " ")  // FieldKey with spaces
+            }.Where(n => !string.IsNullOrEmpty(n)).Distinct().ToList();
+
+            bool found = false;
+            object? matchedValue = null;
+            string? matchedKey = null;
+            
+            foreach (var possibleKey in possibleKeys)
+            {
+                if (employeeData.TryGetValue(possibleKey!, out var value))
+                {
+                    matchedValue = value;
+                    matchedKey = possibleKey;
+                    found = true;
+                    break;
+                }
+                
+                // Also try case-insensitive match
+                var caseInsensitiveMatch = employeeData.FirstOrDefault(kvp => 
+                    string.Equals(kvp.Key, possibleKey, StringComparison.OrdinalIgnoreCase));
+                if (caseInsensitiveMatch.Key != null)
+                {
+                    matchedValue = caseInsensitiveMatch.Value;
+                    matchedKey = caseInsensitiveMatch.Key;
+                    found = true;
+                    break;
+                }
+            }
+            
+            if (found && matchedValue != null)
+            {
+                var formatted = FormatIfDateLike(fieldKey, matchedValue);
+                placeholderMap[fieldKey] = formatted;
+                _logger.LogInformation("✅ Mapped field {FieldKey} from key '{MatchedKey}' to value: '{Value}'", fieldKey, matchedKey, matchedValue);
             }
             else
             {
-                // Try alternative field names
-                var alternativeNames = new[]
-                {
-                    field.FieldName?.Trim(),
-                    field.DisplayName?.Trim(),
-                    field.FieldKey?.Trim()
-                }.Where(n => !string.IsNullOrEmpty(n));
-
-                bool found = false;
-                foreach (var altName in alternativeNames)
-                {
-                    if (employeeData.TryGetValue(altName!, out var altValue))
-                    {
-                        placeholderMap[fieldKey] = altValue?.ToString() ?? string.Empty;
-                        _logger.LogInformation("Mapped field {FieldKey} from alternative name {AltName} to value: {Value}", fieldKey, altName, altValue);
-                        found = true;
-                        break;
-                    }
-                }
-                
-                if (!found)
-                {
-                    _logger.LogWarning("No data found for field {FieldKey} (tried: {FieldName}, {DisplayName})", fieldKey, field.FieldName, field.DisplayName);
-                }
+                _logger.LogWarning("❌ No data found for field {FieldKey} (tried: {PossibleKeys})", fieldKey, string.Join(", ", possibleKeys));
             }
         }
 
         // Map common field variations with template-expected names
         var commonMappings = new Dictionary<string, string[]>
         {
-            ["EmpID"] = new[] { "EMP ID", "EmployeeId", "Employee_ID" },
-            ["EmpName"] = new[] { "EMP NAME", "EmployeeName", "Employee_Name", "Name" },
-            ["Client"] = new[] { "CLIENT", "Client", "Company" },
-            ["DOJ"] = new[] { "DOJ", "DateOfJoining", "JoinDate" },
-            ["LWD"] = new[] { "LWD", "LastWorkingDay", "EndDate" },
-            ["Designation"] = new[] { "DESIGNATION", "Designation", "Position", "Role" },
-            ["CTC"] = new[] { "CTC", "Salary", "Compensation" },
-            ["Email"] = new[] { "EMAIL", "Email", "EmailAddress" }
+            ["EmpID"] = new[] { "Emp. Code", "EMP ID", "EmployeeId", "Employee_ID", "empid", "emp._code" },
+            ["EmpName"] = new[] { "Emp. Name", "EMP NAME", "EmployeeName", "Employee_Name", "Name", "empname", "emp._name" },
+            ["Client"] = new[] { "Client", "CLIENT", "Company", "client" },
+            ["DOJ"] = new[] { "DOJ", "DateOfJoining", "JoinDate", "doj" },
+            ["LWD"] = new[] { "LWD", "LastWorkingDay", "Last Working Day", "EndDate", "lwd" },
+            ["Designation"] = new[] { "Designation", "DESIGNATION", "Position", "Role", "designation" },
+            ["CTC"] = new[] { "CTC", "Salary", "Compensation", "ctc" },
+            ["Email"] = new[] { "Email", "EMAIL", "EmailAddress", "email" }
         };
 
         foreach (var mapping in commonMappings)
         {
-            if (!placeholderMap.ContainsKey(mapping.Key))
+            if (!placeholderMap.ContainsKey(mapping.Key) || string.IsNullOrEmpty(placeholderMap[mapping.Key]))
             {
                 foreach (var fieldName in mapping.Value)
                 {
                     if (employeeData.TryGetValue(fieldName, out var value))
                     {
-                        placeholderMap[mapping.Key] = value?.ToString() ?? string.Empty;
-                        _logger.LogInformation("Mapped common field {MappingKey} from {FieldName} to value: {Value}", mapping.Key, fieldName, value);
-                        break;
+                        var stringValue = FormatIfDateLike(mapping.Key, value);
+                        if (!string.IsNullOrEmpty(stringValue))
+                        {
+                            placeholderMap[mapping.Key] = stringValue;
+                            _logger.LogInformation("✅ Mapped common field {MappingKey} from '{FieldName}' to value: '{Value}'", mapping.Key, fieldName, stringValue);
+                            break;
+                        }
                     }
                 }
             }
         }
 
+        // ✅ CRITICAL: Add ALL employee data with EXACT field names (e.g., "Emp. Name", "Emp. Code")
+        // This ensures content controls tagged with exact field names will find their match
+        foreach (var kvp in employeeData)
+        {
+            var key = kvp.Key;
+            var value = FormatIfDateLike(key, kvp.Value);
+            
+            // Add with exact key from data (don't override if already exists)
+            if (!string.IsNullOrEmpty(key) && !placeholderMap.ContainsKey(key))
+            {
+                placeholderMap[key] = value;
+                _logger.LogInformation("✅ Added exact field name '{Key}' = '{Value}' to placeholder map", key, value);
+            }
+        }
+
+        // If we still don't have values for key fields, try to provide default values
+        if (!placeholderMap.ContainsKey("DOJ") || string.IsNullOrEmpty(placeholderMap["DOJ"]))
+        {
+            placeholderMap["DOJ"] = "N/A";
+            _logger.LogInformation("Set default value for DOJ: N/A");
+        }
+        if (!placeholderMap.ContainsKey("LWD") || string.IsNullOrEmpty(placeholderMap["LWD"]))
+        {
+            placeholderMap["LWD"] = "N/A";
+            _logger.LogInformation("Set default value for LWD: N/A");
+        }
+        if (!placeholderMap.ContainsKey("Designation") || string.IsNullOrEmpty(placeholderMap["Designation"]))
+        {
+            placeholderMap["Designation"] = "N/A";
+            _logger.LogInformation("Set default value for Designation: N/A");
+        }
+        if (!placeholderMap.ContainsKey("CTC") || string.IsNullOrEmpty(placeholderMap["CTC"]))
+        {
+            placeholderMap["CTC"] = "N/A";
+            _logger.LogInformation("Set default value for CTC: N/A");
+        }
+
         // Add common placeholders
-        placeholderMap["Date"] = DateTime.Now.ToString("dd/MM/yyyy");
-        placeholderMap["CurrentDate"] = DateTime.Now.ToString("dd/MM/yyyy");
+        placeholderMap["Date"] = DateTime.Now.ToString("dd-MMM-yyyy");
+        placeholderMap["CurrentDate"] = DateTime.Now.ToString("dd-MMM-yyyy");
         placeholderMap["CurrentTime"] = DateTime.Now.ToString("HH:mm:ss");
         placeholderMap["CompanyName"] = "Collabera Talent Solutions Pvt. Ltd";
 
-        _logger.LogInformation("Created placeholder mapping with {Count} entries: {Mappings}", 
+        _logger.LogInformation("🔍 [PLACEHOLDER-MAPPING] Created placeholder mapping with {Count} entries: {Mappings}", 
             placeholderMap.Count, 
             string.Join(", ", placeholderMap.Select(kvp => $"{kvp.Key}={kvp.Value}")));
         
+        _logger.LogInformation("🔍 [PLACEHOLDER-MAPPING] Final placeholder map: {PlaceholderMap}", 
+            System.Text.Json.JsonSerializer.Serialize(placeholderMap, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+        
         return placeholderMap;
+    }
+
+    private static string FormatIfDateLike(string? fieldKey, object? value)
+    {
+        try
+        {
+            if (value == null) return string.Empty;
+            if (value is DateTime dt)
+            {
+                return dt.ToString("dd-MMM-yyyy", CultureInfo.InvariantCulture);
+            }
+            var s = value.ToString() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(s)) return string.Empty;
+
+            // Quick hints by field name
+            var key = fieldKey?.ToLowerInvariant() ?? string.Empty;
+            var looksLikeDateField = key.Contains("date") || key.Contains("doj") || key.Contains("lwd") || key.Contains("joining") || key.Contains("appointment");
+
+            // Try exact formats first
+            string[] formats = new[]
+            {
+                "dd/MM/yyyy", "d/M/yyyy", "dd-MM-yyyy", "d-M-yyyy", "dd.MM.yyyy",
+                "yyyy-MM-dd", "M/d/yyyy", "MM/dd/yyyy", "dd-MMM-yyyy", "d-MMM-yyyy"
+            };
+            if (DateTime.TryParseExact(s.Trim(), formats, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsed))
+            {
+                return parsed.ToString("dd-MMM-yyyy", CultureInfo.InvariantCulture);
+            }
+            // Fallback relaxed parse when the field name suggests a date
+            if (looksLikeDateField && DateTime.TryParse(s, CultureInfo.InvariantCulture, DateTimeStyles.None, out parsed))
+            {
+                return parsed.ToString("dd-MMM-yyyy", CultureInfo.InvariantCulture);
+            }
+            return s;
+        }
+        catch
+        {
+            return value?.ToString() ?? string.Empty;
+        }
     }
 
     private async Task<byte[]> ReadTemplateFile(DocumentTemplate template)
     {
         try
         {
+            // If File navigation property is not loaded, load it from database
+            if (template.File == null)
+            {
+                _logger.LogInformation("🔍 [READ-TEMPLATE] File property not loaded, fetching from database for FileId: {FileId}", template.FileId);
+                var fileReference = await _fileReferenceRepository.GetByIdAsync(template.FileId);
+                if (fileReference != null)
+                {
+                    template.File = fileReference;
+                    _logger.LogInformation("✅ [READ-TEMPLATE] Loaded file reference: {FilePath}", fileReference.FilePath);
+                }
+                else
+                {
+                    _logger.LogError("❌ [READ-TEMPLATE] FileReference not found in database for FileId: {FileId}", template.FileId);
+                }
+            }
+            
             // Try to read from the file path if it's available
             if (template.File != null && !string.IsNullOrEmpty(template.File.FilePath) && File.Exists(template.File.FilePath))
             {
-                _logger.LogInformation("Reading template from File.FilePath: {FilePath}", template.File.FilePath);
+                _logger.LogInformation("✅ [READ-TEMPLATE] Reading template from File.FilePath: {FilePath}", template.File.FilePath);
                 return await File.ReadAllBytesAsync(template.File.FilePath);
             }
 
             // If the file reference is not loaded, try to construct the path
             var uploadsPath = SystemPath.Combine(Directory.GetCurrentDirectory(), "uploads", "template");
-            _logger.LogInformation("Looking for template file in: {UploadsPath}", uploadsPath);
+            _logger.LogWarning("⚠️ [READ-TEMPLATE] File path not found or doesn't exist. Looking for template file in: {UploadsPath}", uploadsPath);
             
             // Try different file naming patterns
             var possibleFileNames = new[]
@@ -420,10 +597,13 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
             using var wordDoc = new WordDocument(templateStream, FormatType.Docx);
             using var outputStream = new MemoryStream();
 
-            _logger.LogInformation("Processing Word document with Syncfusion DocIO - filling Rich Content Controls");
+            _logger.LogInformation("Processing Word document with Syncfusion DocIO - filling Rich Content Controls ONLY");
 
-            // Fill Rich Content Controls instead of replacing text
+            // Fill Rich Content Controls ONLY - do NOT replace plain text
             FillRichContentControls(wordDoc, placeholderMap);
+            
+            // Plain text replacement DISABLED - only content controls will be filled
+            _logger.LogInformation("=== CONTENT CONTROL FILLING COMPLETE (plain text replacement disabled) ===");
 
             // Handle signature replacement separately
             if (!string.IsNullOrEmpty(signaturePath))
@@ -433,8 +613,8 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
                 wordDoc.Save(docxStream, Syncfusion.DocIO.FormatType.Docx);
                 docxStream.Position = 0;
 
-                // Process signature using OpenXML
-                await ProcessSignaturePlaceholderAsync(docxStream, signaturePath);
+                 // Process signature using OpenXML (also fills SdtCell/SdtBlock content controls that Syncfusion can't handle)
+                 await ProcessSignaturePlaceholderAsync(docxStream, signaturePath, placeholderMap);
 
                 // Create new WordDocument from the updated stream
                 docxStream.Position = 0;
@@ -458,51 +638,93 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
         }
     }
 
+    private void ReplaceTextPlaceholders(WordDocument wordDoc, Dictionary<string, string> placeholderMap)
+    {
+        try
+        {
+            int totalReplacements = 0;
+            
+            foreach (var placeholder in placeholderMap)
+            {
+                // Try different placeholder formats
+                var placeholderVariations = new[]
+                {
+                    placeholder.Key,                    // Plain text: Emp. Name
+                    $"{{{placeholder.Key}}}",           // Braces: {Emp. Name}
+                    $"<<{placeholder.Key}>>",           // Angle brackets: <<Emp. Name>>
+                    $"[{placeholder.Key}]",             // Square brackets: [Emp. Name]
+                };
+                
+                foreach (var variation in placeholderVariations)
+                {
+                    // Use FindAll with ReplaceAll to replace ALL occurrences
+                    var textSelection = wordDoc.Find(variation, false, false);
+                    if (textSelection != null)
+                    {
+                        // Replace all occurrences using a loop
+                        int count = 0;
+                        while (textSelection != null)
+                        {
+                            textSelection.GetAsOneRange().Text = placeholder.Value;
+                            count++;
+                            textSelection = wordDoc.Find(variation, false, false);
+                        }
+                        
+                        if (count > 0)
+                        {
+                            totalReplacements += count;
+                            _logger.LogInformation("✅ Replaced {Count} occurrence(s) of '{Placeholder}' with '{Value}'", 
+                                count, variation, placeholder.Value);
+                        }
+                    }
+                }
+            }
+            
+            _logger.LogInformation("Total text replacements made: {TotalReplacements}", totalReplacements);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error in plain text placeholder replacement");
+            // Don't throw - continue processing even if text replacement fails
+        }
+    }
+
     private void FillRichContentControls(WordDocument wordDoc, Dictionary<string, string> placeholderMap)
     {
         try
         {
             _logger.LogInformation("=== STARTING RICH TEXT CONTENT CONTROL PROCESSING ===");
             _logger.LogInformation("Available placeholder data: {Placeholders}", string.Join(", ", placeholderMap.Keys));
+            _logger.LogInformation("🔍 [TEMPLATE-DEBUG] Placeholder map keys: {Keys}", string.Join(", ", placeholderMap.Keys));
+            _logger.LogInformation("🔍 [TEMPLATE-DEBUG] Placeholder map values: {Values}", string.Join(", ", placeholderMap.Values));
 
             int totalContentControls = 0;
             int filledControls = 0;
 
-            // Method 1: Iterate through all sections and paragraphs
-            _logger.LogInformation("=== METHOD 1: Iterating through sections and paragraphs ===");
+            // Process all sections
             foreach (IWSection section in wordDoc.Sections)
             {
                 _logger.LogInformation("Processing section {SectionIndex}", wordDoc.Sections.IndexOf(section));
                 
+                // Process body paragraphs
                 foreach (IWParagraph paragraph in section.Paragraphs)
                 {
-                    _logger.LogInformation("Processing paragraph {ParagraphIndex} in section", section.Paragraphs.IndexOf(paragraph));
-                    
-                    foreach (ParagraphItem item in paragraph.ChildEntities)
+                    ProcessParagraphForContentControls(paragraph, placeholderMap, ref totalContentControls, ref filledControls);
+                }
+                
+                // Process tables in body
+                foreach (WTable table in section.Tables)
+                {
+                    ProcessTableForContentControls(table, placeholderMap, ref totalContentControls, ref filledControls);
+                }
+                
+                // Process text boxes in body
+                foreach (var entity in section.Body.ChildEntities)
+                {
+                    if (entity is WTextBox textBox)
                     {
-                        _logger.LogInformation("Found paragraph item of type: {ItemType}", item.GetType().Name);
-                        
-                        // Check for different types of content controls
-                        if (item is InlineContentControl inlineControl)
-                        {
-                            totalContentControls++;
-                            _logger.LogInformation("Found InlineContentControl");
-                            
-                            // Only process rich text content controls, skip picture content controls
-                            var tagName = inlineControl.ContentControlProperties?.Tag ?? string.Empty;
-                            if (tagName.Trim() != "Signature") // Skip signature content controls as they are handled separately
-                            {
-                                ProcessInlineContentControl(inlineControl, placeholderMap, ref filledControls);
-                            }
-                            else
-                            {
-                                _logger.LogInformation("Skipping Signature content control - will be handled by picture content control processor");
-                            }
-                        }
-                        else
-                        {
-                            _logger.LogInformation("Item is not a content control: {ItemType}", item.GetType().Name);
-                        }
+                        _logger.LogInformation("🔍 [SECTION] Found text box in section body, processing content");
+                        ProcessTextBoxForContentControls(textBox, placeholderMap, ref totalContentControls, ref filledControls);
                     }
                 }
             }
@@ -518,6 +740,35 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
         }
     }
 
+    private void ProcessParagraphForContentControls(IWParagraph paragraph, Dictionary<string, string> placeholderMap, ref int totalContentControls, ref int filledControls)
+    {
+        try
+        {
+            foreach (ParagraphItem item in paragraph.ChildEntities)
+            {
+                        if (item is InlineContentControl inlineControl)
+                        {
+                            totalContentControls++;
+                            var tagName = inlineControl.ContentControlProperties?.Tag ?? string.Empty;
+                    _logger.LogInformation("🔍 [CONTENT-CONTROL] Found InlineContentControl with tag: '{TagName}'", tagName);
+                    
+                    if (tagName.Trim() != "Signature") // Skip signature content controls
+                            {
+                                ProcessInlineContentControl(inlineControl, placeholderMap, ref filledControls);
+                            }
+                            else
+                            {
+                        _logger.LogInformation("Skipping Signature content control - will be handled separately");
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error processing paragraph for content controls");
+        }
+    }
+
 
     private void ProcessInlineContentControl(InlineContentControl inlineControl, Dictionary<string, string> placeholderMap, ref int filledControls)
     {
@@ -526,7 +777,7 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
             var tagName = inlineControl.ContentControlProperties?.Tag ?? string.Empty;
             var title = inlineControl.ContentControlProperties?.Title ?? string.Empty;
             
-            _logger.LogInformation("Processing InlineContentControl - Tag: '{TagName}', Title: '{Title}'", tagName, title);
+            _logger.LogInformation("🔍 [TEMPLATE-DEBUG] Processing InlineContentControl - Tag: '{TagName}', Title: '{Title}'", tagName, title);
 
             // Try to find matching data
                                 string? valueToFill = null;
@@ -536,10 +787,12 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
                                 if (placeholderMap.TryGetValue(tagName, out valueToFill))
                                 {
                 matchedKey = tagName;
-                                    _logger.LogInformation("Found exact match for tag {TagName}: {Value}", tagName, valueToFill);
+                                    _logger.LogInformation("🔍 [TEMPLATE-DEBUG] Found exact match for tag {TagName}: {Value}", tagName, valueToFill);
                                 }
                                 else
                                 {
+                                    _logger.LogInformation("🔍 [TEMPLATE-DEBUG] No exact match for tag '{TagName}'. Available keys: {Keys}", tagName, string.Join(", ", placeholderMap.Keys));
+                                    
                                     // Try case-insensitive match
                                     var caseInsensitiveMatch = placeholderMap.FirstOrDefault(kvp => 
                                         string.Equals(kvp.Key, tagName, StringComparison.OrdinalIgnoreCase));
@@ -548,7 +801,11 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
                                     {
                                         valueToFill = caseInsensitiveMatch.Value;
                     matchedKey = caseInsensitiveMatch.Key;
-                                        _logger.LogInformation("Found case-insensitive match for tag {TagName}: {Value}", tagName, valueToFill);
+                                        _logger.LogInformation("🔍 [TEMPLATE-DEBUG] Found case-insensitive match for tag {TagName}: {Value}", tagName, valueToFill);
+                                    }
+                                    else
+                                    {
+                                        _logger.LogWarning("🔍 [TEMPLATE-DEBUG] No match found for tag '{TagName}' in placeholder map", tagName);
                                     }
                                 }
 
@@ -579,22 +836,35 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
     {
         try
         {
-            _logger.LogInformation("Processing table with {RowCount} rows", table.Rows.Count);
+            _logger.LogInformation("🔍 [TABLE] Processing table with {RowCount} rows", table.Rows.Count);
             
             foreach (WTableRow row in table.Rows)
             {
+                _logger.LogInformation("🔍 [TABLE] Processing row with {CellCount} cells", row.Cells.Count);
                 foreach (WTableCell cell in row.Cells)
                 {
+                    _logger.LogInformation("🔍 [TABLE] Processing cell with {ParagraphCount} paragraphs", cell.Paragraphs.Count);
+                    
+                    // Process paragraphs in this cell
                     foreach (IWParagraph paragraph in cell.Paragraphs)
                     {
-                        foreach (ParagraphItem item in paragraph.ChildEntities)
+                        ProcessParagraphForContentControls(paragraph, placeholderMap, ref totalContentControls, ref filledControls);
+                    }
+                    
+                    // Process nested tables in this cell
+                    foreach (WTable nestedTable in cell.Tables)
+                    {
+                        _logger.LogInformation("🔍 [TABLE] Found nested table, processing recursively");
+                        ProcessTableForContentControls(nestedTable, placeholderMap, ref totalContentControls, ref filledControls);
+                    }
+                    
+                    // Process text boxes in this cell
+                    foreach (var entity in cell.ChildEntities)
+                    {
+                        if (entity is WTextBox textBox)
                         {
-                            if (item is InlineContentControl inlineControl)
-                            {
-                                totalContentControls++;
-                                _logger.LogInformation("Found InlineContentControl in table cell");
-                                ProcessInlineContentControl(inlineControl, placeholderMap, ref filledControls);
-                            }
+                            _logger.LogInformation("🔍 [TABLE] Found text box in cell, processing content");
+                            ProcessTextBoxForContentControls(textBox, placeholderMap, ref totalContentControls, ref filledControls);
                         }
                     }
                 }
@@ -606,11 +876,34 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
         }
     }
 
-    private async Task ProcessSignaturePlaceholderAsync(MemoryStream docxStream, string signaturePath)
+    private void ProcessTextBoxForContentControls(WTextBox textBox, Dictionary<string, string> placeholderMap, ref int totalContentControls, ref int filledControls)
     {
         try
         {
-            _logger.LogInformation("=== STARTING SIGNATURE PROCESSING ===");
+            _logger.LogInformation("🔍 [TEXTBOX] Processing text box");
+            foreach (var entity in textBox.ChildEntities)
+            {
+                if (entity is IWParagraph paragraph)
+                {
+                    ProcessParagraphForContentControls(paragraph, placeholderMap, ref totalContentControls, ref filledControls);
+                }
+                else if (entity is WTable table)
+                {
+                    ProcessTableForContentControls(table, placeholderMap, ref totalContentControls, ref filledControls);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error processing text box for content controls");
+        }
+    }
+
+     private async Task ProcessSignaturePlaceholderAsync(MemoryStream docxStream, string signaturePath, Dictionary<string, string> placeholderMap)
+     {
+         try
+         {
+             _logger.LogInformation("=== STARTING OPENXML PROCESSING (Signature + SdtCell/SdtBlock Content Controls) ===");
             _logger.LogInformation("Processing signature placeholder with path: {SignaturePath}", signaturePath);
 
             string fullSignaturePath = string.Empty;
@@ -770,8 +1063,8 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
             _logger.LogInformation("Cleaning up signature image: {FileName}", signatureFileName);
             var cleanedSignatureBytes = _signatureCleanupService.CleanupSignature(signatureBytes, signatureFileName);
 
-            // Process signature using OpenXML
-            bool signatureFound = await ProcessSignatureWithOpenXML(docxStream, cleanedSignatureBytes, signatureFileName);
+             // Process signature using OpenXML (also fills SdtCell/SdtBlock content controls)
+             bool signatureFound = await ProcessSignatureWithOpenXML(docxStream, cleanedSignatureBytes, signatureFileName, placeholderMap);
             
             if (signatureFound)
             {
@@ -858,8 +1151,8 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
             }
 
             // Look up the FileReference from the database
-            var fileReference = await _dbContext.FileReferences
-                .FirstOrDefaultAsync(fr => fr.Id == fileGuid);
+            var allFileReferences = await _fileReferenceRepository.GetAllAsync();
+            var fileReference = allFileReferences.FirstOrDefault(fr => fr.Id == fileGuid);
 
             if (fileReference == null)
             {
@@ -922,9 +1215,9 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
     }
 
     /// <summary>
-    /// Process signature using OpenXML - specifically targets picture content controls
+     /// Process signature using OpenXML - handles picture content controls (Signature) AND SdtCell/SdtBlock text content controls
     /// </summary>
-    private async Task<bool> ProcessSignatureWithOpenXML(MemoryStream docxStream, byte[] cleanedImageBytes, string signatureFileName)
+     private async Task<bool> ProcessSignatureWithOpenXML(MemoryStream docxStream, byte[] cleanedImageBytes, string signatureFileName, Dictionary<string, string> placeholderMap)
     {
         try
         {
@@ -1039,6 +1332,96 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "Error replacing signature image in OpenXML");
+                    }
+                }
+                else
+                {
+                    // ✅ ONLY fill SdtCell and SdtBlock (Syncfusion already handles SdtRun!)
+                    // Check the SDT type first
+                    var sdtContentRun = sdt.Elements<SdtContentRun>().FirstOrDefault();
+                    var sdtContentBlock = sdt.Elements<SdtContentBlock>().FirstOrDefault();
+                    var sdtContentCell = sdt.Elements<SdtContentCell>().FirstOrDefault();
+                    
+                    // SKIP SdtRun types - Syncfusion already filled these
+                    if (sdtContentRun != null)
+                    {
+                        _logger.LogInformation("⏭️ [OPENXML] Skipping SdtRun content control '{Tag}' - already filled by Syncfusion", tag);
+                        continue;
+                    }
+                    
+                    // ONLY process SdtBlock and SdtCell
+                    if (placeholderMap.TryGetValue(tag, out var value) && !string.IsNullOrEmpty(value))
+                    {
+                        _logger.LogInformation("🔍 [OPENXML] Found value for tag '{Tag}': {Value}", tag, value);
+                        
+                        DocumentFormat.OpenXml.OpenXmlElement? sdtContent = sdtContentBlock as DocumentFormat.OpenXml.OpenXmlElement 
+                            ?? sdtContentCell as DocumentFormat.OpenXml.OpenXmlElement;
+                        
+                        if (sdtContent != null)
+                        {
+                            // If this cell/block contains nested SdtRun content controls, they were already filled by Syncfusion.
+                            // To avoid duplicates (e.g., name appearing twice), skip filling here.
+                            var hasNestedSdtRun = sdtContent
+                                .Descendants<DocumentFormat.OpenXml.Wordprocessing.SdtRun>()
+                                .Any();
+                            if (hasNestedSdtRun)
+                            {
+                                _logger.LogInformation("⏭️ [OPENXML] Skipping tag '{Tag}' in SdtCell/SdtBlock because nested SdtRun exists (already filled by Syncfusion)", tag);
+                                continue;
+                            }
+
+                            // Find all paragraphs in the content
+                            var paragraphs = sdtContent.Descendants<DocumentFormat.OpenXml.Wordprocessing.Paragraph>().ToList();
+                            
+                            if (paragraphs.Any())
+                            {
+                                // Clear all paragraphs except the first one
+                                foreach (var p in paragraphs.Skip(1))
+                                {
+                                    p.Remove();
+                                }
+                                
+                                // Update the first paragraph with our value
+                                var firstParagraph = paragraphs.First();
+                                
+                                // Remove all existing runs (clear previously rendered plain text)
+                                firstParagraph.RemoveAllChildren<DocumentFormat.OpenXml.Wordprocessing.Run>();
+                                // Also clear any nested content control runs if present
+                                firstParagraph.RemoveAllChildren<DocumentFormat.OpenXml.Wordprocessing.SdtRun>();
+                                
+                                // Add new run with our value
+                                var run = new DocumentFormat.OpenXml.Wordprocessing.Run();
+                                var text = new DocumentFormat.OpenXml.Wordprocessing.Text(value);
+                                run.Append(text);
+                                firstParagraph.Append(run);
+                                
+                                _logger.LogInformation("✅ [OPENXML] Successfully filled {SdtType} content control '{Tag}' with value: {Value}", 
+                                    sdtContent.GetType().Name, tag, value);
+                            }
+                            else
+                            {
+                                // No paragraphs exist, create a new one
+                                var paragraph = new DocumentFormat.OpenXml.Wordprocessing.Paragraph();
+                                var run = new DocumentFormat.OpenXml.Wordprocessing.Run();
+                                var text = new DocumentFormat.OpenXml.Wordprocessing.Text(value);
+                                run.Append(text);
+                                paragraph.Append(run);
+                                sdtContent.Append(paragraph);
+                                
+                                _logger.LogInformation("✅ [OPENXML] Created new paragraph and filled {SdtType} content control '{Tag}' with value: {Value}", 
+                                    sdtContent.GetType().Name, tag, value);
+                            }
+                        }
+                        else
+                        {
+                            _logger.LogWarning("⚠️ [OPENXML] Could not find content element for SDT with tag: {Tag}, type: {SdtType}", 
+                                tag, sdt.GetType().Name);
+                        }
+                    }
+                    else
+                    {
+                        _logger.LogInformation("🔍 [OPENXML] No value found for tag '{Tag}' in placeholder map (available keys: {Keys})", 
+                            tag, string.Join(", ", placeholderMap.Keys.Take(10)));
                     }
                 }
             }
@@ -1231,6 +1614,116 @@ public class DynamicLetterGenerationService : IDynamicLetterGenerationService
         {
             _logger.LogError(ex, "Error inserting new signature image");
             return Task.FromResult(false);
+        }
+    }
+
+    private async Task<Guid?> GetSignatureIdFromPath(string? signaturePath)
+    {
+        if (string.IsNullOrEmpty(signaturePath))
+            return null;
+
+        // Try to parse as GUID first
+        if (Guid.TryParse(signaturePath, out var signatureId))
+            return signatureId;
+
+        // If not a GUID, try to find the signature by name
+        try
+        {
+            var signatures = await _fileReferenceRepository.GetAllAsync();
+            var signature = signatures.FirstOrDefault(s => 
+                s.FileName?.Contains(signaturePath, StringComparison.OrdinalIgnoreCase) == true);
+            
+            return signature?.Id;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error looking up signature ID for path: {SignaturePath}", signaturePath);
+            return null;
+        }
+    }
+
+    private async Task StoreGeneratedLetter(DynamicTabDto tab, EmployeeDto employee, DocumentTemplate template, Guid? signatureId, byte[] letterBytes, Dictionary<string, object> employeeData)
+    {
+        try
+        {
+            _logger.LogInformation("Storing generated letter for employee: {EmployeeId}, template: {TemplateId}", employee.EmployeeId, template.Id);
+
+            // Create file reference for the generated letter
+            var fileName = $"{employee.EmployeeId}_{tab.Name.Replace(" ", "_")}_{DateTime.Now:yyyyMMdd_HHmmss}.docx";
+            var filePath = SystemPath.Combine("uploads", "generated", tab.Id, fileName);
+            
+            // Ensure directory exists
+            var directory = SystemPath.GetDirectoryName(filePath);
+            if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+            {
+                Directory.CreateDirectory(directory);
+            }
+
+            // Write the file
+            await File.WriteAllBytesAsync(filePath, letterBytes);
+
+            // Get admin user as fallback for system-generated files
+            var adminUser = await _userRepository.FirstOrDefaultAsync(u => u.Email == "admin@collabera.com");
+            var uploadedById = adminUser?.Id ?? throw new InvalidOperationException("Admin user not found for file upload");
+            
+            // Create file reference
+            var fileReference = new FileReference
+            {
+                Id = Guid.NewGuid(),
+                FileName = fileName,
+                FilePath = filePath,
+                FileSize = letterBytes.Length,
+                MimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                Category = "document",
+                SubCategory = "generated",
+                UploadedBy = uploadedById,
+                UploadedAt = DateTime.UtcNow
+            };
+
+            await _fileReferenceRepository.AddAsync(fileReference);
+
+            // Create metadata
+            var metadata = new Dictionary<string, object>
+            {
+                ["EmployeeId"] = employee.EmployeeId,
+                ["EmployeeName"] = employee.Name,
+                ["TemplateId"] = template.Id.ToString(),
+                ["TemplateName"] = template.Name,
+                ["GeneratedAt"] = DateTime.UtcNow.ToString("O"),
+                ["TabId"] = tab.Id,
+                ["TabName"] = tab.Name,
+                ["EmployeeData"] = employeeData
+            };
+
+            if (signatureId.HasValue)
+            {
+                metadata["SignatureId"] = signatureId.Value.ToString();
+            }
+
+            // Create generated document record
+            var generatedDocument = new GeneratedDocument
+            {
+                Id = Guid.NewGuid(),
+                LetterTypeDefinitionId = Guid.Parse(tab.Id),
+                TemplateId = template.Id,
+                SignatureId = signatureId,
+                FileId = fileReference.Id,
+                GeneratedBy = uploadedById, // Use admin user for system-generated files
+                CreatedBy = uploadedById, // Use admin user for system-generated files
+                FileName = fileName,
+                GeneratedAt = DateTime.UtcNow,
+                CreatedAt = DateTime.UtcNow,
+                Metadata = JsonSerializer.Serialize(metadata)
+            };
+
+            await _generatedDocumentRepository.AddAsync(generatedDocument);
+
+            _logger.LogInformation("Successfully stored generated letter: {FileName} with ID: {DocumentId}", fileName, generatedDocument.Id);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error storing generated letter for employee: {EmployeeId}", employee.EmployeeId);
+            throw;
         }
     }
 }

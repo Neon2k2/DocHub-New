@@ -26,31 +26,6 @@ public class ExcelController : ControllerBase
         _logger = logger;
     }
 
-    [HttpPost("upload")]
-    public async Task<ActionResult<ApiResponse<ExcelUploadDto>>> UploadExcel([FromForm] UploadExcelRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ApiResponse<ExcelUploadDto>.ErrorResult("Invalid request data"));
-            }
-
-            var userId = GetCurrentUserId();
-            var upload = await _excelService.UploadExcelAsync(request, userId);
-            return Ok(ApiResponse<ExcelUploadDto>.SuccessResult(upload));
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(ApiResponse<ExcelUploadDto>.ErrorResult(ex.Message));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error uploading Excel file");
-            return StatusCode(500, ApiResponse<ExcelUploadDto>.ErrorResult("An error occurred while uploading Excel file"));
-        }
-    }
-
     // Frontend-compatible endpoint for Excel upload by tab
     [HttpPost("tab/{tabId}")]
     public async Task<ActionResult<ApiResponse<FrontendExcelData>>> UploadExcelForTab(string tabId, [FromForm] IFormFile file, [FromForm] string? description, [FromForm] string? metadata)
@@ -72,574 +47,229 @@ public class ExcelController : ControllerBase
             if (!Guid.TryParse(tabId, out var tabGuid))
             {
                 _logger.LogError("❌ [EXCEL-CONTROLLER] Invalid tab ID format: {TabId}", tabId);
-                return BadRequest(ApiResponse<FrontendExcelData>.ErrorResult("Invalid tab ID"));
+                return BadRequest(ApiResponse<FrontendExcelData>.ErrorResult("Invalid tab ID format"));
             }
 
-            // Create UploadExcelRequest from form data
-            _logger.LogInformation("📝 [EXCEL-CONTROLLER] Creating UploadExcelRequest...");
-            var request = new UploadExcelRequest
+            // Convert IFormFile to UploadExcelRequest
+            var uploadRequest = new UploadExcelRequest
             {
                 File = file,
-                Category = "excel", // Required field
-                SubCategory = "upload",
                 Description = description ?? string.Empty,
-                LetterTypeDefinitionId = tabGuid, // Map tabId to LetterTypeDefinitionId
-                Metadata = metadata
+                LetterTypeDefinitionId = tabGuid,
+                Metadata = metadata ?? string.Empty
             };
 
-            var userId = GetCurrentUserId();
-            _logger.LogInformation("👤 [EXCEL-CONTROLLER] Current user ID: {UserId}", userId);
-            
             _logger.LogInformation("🔄 [EXCEL-CONTROLLER] Calling ExcelService.UploadExcelAsync...");
-            var upload = await _excelService.UploadExcelAsync(request, userId);
+            var upload = await _excelService.UploadExcelAsync(uploadRequest, GetCurrentUserId());
             _logger.LogInformation("✅ [EXCEL-CONTROLLER] ExcelService.UploadExcelAsync completed successfully");
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Upload DTO ID: {Id}", upload.Id);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Upload DTO ID is empty: {IsEmpty}", upload.Id == Guid.Empty);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Upload DTO FileName: {FileName}", upload.FileName);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Upload DTO CreatedAt: {CreatedAt}", upload.CreatedAt);
+
+            // Convert to frontend-compatible format
+            var frontendData = ConvertToFrontendExcelData(upload);
+            _logger.LogInformation("✅ [EXCEL-CONTROLLER] Successfully converted to frontend format");
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Frontend data ID: {Id}", frontendData.Id);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Frontend data FileName: {FileName}", frontendData.FileName);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Frontend data Headers count: {Count}", frontendData.Headers.Count);
+
+            var response = ApiResponse<FrontendExcelData>.SuccessResult(frontendData);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Final response data ID: {Id}", response.Data?.Id);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Final response data: {Data}", JsonSerializer.Serialize(response.Data));
             
-            // Process the Excel data and import into dynamic table
-            _logger.LogInformation("🔄 [EXCEL-CONTROLLER] Processing Excel data and importing into dynamic table...");
-            try
-            {
-                var importSuccess = await _excelService.ImportExcelDataAsync(upload.Id, tabGuid, "{}", userId);
-                _logger.LogInformation("✅ [EXCEL-CONTROLLER] Excel data import completed: {Success}", importSuccess);
-            }
-            catch (InvalidOperationException ex) when (ex.Message.Contains("No dynamic table found"))
-            {
-                _logger.LogWarning("⚠️ [EXCEL-CONTROLLER] Dynamic table not found for tab {TabId}, skipping import: {Message}", tabGuid, ex.Message);
-                // Continue without throwing - the upload was successful, just no table to import into yet
-            }
-            catch (Exception ex)
-            {
-                _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error importing Excel data: {Message}", ex.Message);
-                // Continue without throwing - the upload was successful, just import failed
-            }
-            
-            // Convert to frontend format
-            _logger.LogInformation("🔄 [EXCEL-CONTROLLER] Converting to frontend format...");
-            var frontendData = await ConvertToFrontendExcelData(upload);
-            _logger.LogInformation("✅ [EXCEL-CONTROLLER] Frontend conversion completed");
-            
-            _logger.LogInformation("🎉 [EXCEL-CONTROLLER] Returning success response");
-            return Ok(ApiResponse<FrontendExcelData>.SuccessResult(frontendData));
-        }
-        catch (ArgumentException ex)
-        {
-            _logger.LogError("❌ [EXCEL-CONTROLLER] ArgumentException: {Message}", ex.Message);
-            return BadRequest(ApiResponse<FrontendExcelData>.ErrorResult(ex.Message));
+            return Ok(response);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error uploading Excel file for tab {TabId}: {Message}", tabId, ex.Message);
+            _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error uploading Excel file for tab {TabId}", tabId);
             return StatusCode(500, ApiResponse<FrontendExcelData>.ErrorResult("An error occurred while uploading Excel file"));
         }
     }
 
-    // Frontend-compatible endpoint to get Excel data for a tab
     [HttpGet("tab/{tabId}")]
     public async Task<ActionResult<ApiResponse<FrontendExcelData>>> GetExcelDataForTab(string tabId)
     {
         try
         {
+            _logger.LogInformation("🌐 [EXCEL-CONTROLLER] Getting Excel data for tab {TabId}", tabId);
+            
             if (!Guid.TryParse(tabId, out var tabGuid))
             {
-                return BadRequest(ApiResponse<FrontendExcelData>.ErrorResult("Invalid tab ID"));
+                _logger.LogError("❌ [EXCEL-CONTROLLER] Invalid tab ID format: {TabId}", tabId);
+                return BadRequest(ApiResponse<FrontendExcelData>.ErrorResult("Invalid tab ID format"));
             }
 
-            // For now, return mock data structure
-            // In a real implementation, you'd query ExcelUploads by LetterTypeDefinitionId
-            var uploads = await _excelService.GetExcelUploadsAsync();
-            var tabUpload = uploads.FirstOrDefault(u => u.LetterTypeDefinitionId == tabGuid);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Looking for Excel uploads for tab {TabId}", tabId);
+            
+            // Get Excel uploads for this specific tab and get the latest one
+            var uploads = await _excelService.GetExcelUploadsAsync(tabGuid);
+            var tabUpload = uploads.OrderByDescending(u => u.CreatedAt).FirstOrDefault();
 
             if (tabUpload == null)
             {
+                _logger.LogInformation("ℹ️ [EXCEL-CONTROLLER] No Excel uploads found for tab {TabId}, returning empty data", tabId);
                 return Ok(ApiResponse<FrontendExcelData>.SuccessResult(new FrontendExcelData
                 {
                     Id = Guid.Empty,
                     Headers = new List<string>(),
                     Data = new List<Dictionary<string, object>>(),
-                    FileName = "",
+                    FileName = string.Empty,
                     FileSize = 0,
                     UploadedAt = DateTime.UtcNow
                 }));
             }
 
-            var frontendData = await ConvertToFrontendExcelData(tabUpload);
+            _logger.LogInformation("✅ [EXCEL-CONTROLLER] Found Excel upload for tab {TabId}: {UploadId}", tabId, tabUpload.Id);
+            
+            // If the upload is processed, get data from the dynamic table
+            if (tabUpload.IsProcessed && !string.IsNullOrEmpty(tabUpload.ParsedData))
+            {
+                try
+                {
+                    var parsedData = JsonSerializer.Deserialize<Dictionary<string, object>>(tabUpload.ParsedData);
+                    if (parsedData != null && parsedData.ContainsKey("TableName"))
+                    {
+                        var tableName = parsedData["TableName"].ToString();
+                        _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Getting data from dynamic table: {TableName}", tableName);
+                        
+                        var tableData = await _excelService.GetDataFromDynamicTableAsync(tableName!);
+                        var processedFrontendData = ConvertToFrontendExcelData(tabUpload, tableData);
+                        return Ok(ApiResponse<FrontendExcelData>.SuccessResult(processedFrontendData));
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error getting data from dynamic table for upload {UploadId}", tabUpload.Id);
+                }
+            }
+            
+            var frontendData = ConvertToFrontendExcelData(tabUpload);
             return Ok(ApiResponse<FrontendExcelData>.SuccessResult(frontendData));
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting Excel data for tab {TabId}", tabId);
-            return StatusCode(500, ApiResponse<FrontendExcelData>.ErrorResult("An error occurred while getting Excel data"));
-        }
-    }
-
-    [HttpPost("upload-frontend")]
-    public async Task<ActionResult<FrontendExcelUploadResponse>> UploadExcelFrontend([FromForm] UploadExcelRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return Ok(new FrontendExcelUploadResponse 
-                { 
-                    Success = false, 
-                    Error = "Invalid request data" 
-                });
-            }
-
-            var userId = GetCurrentUserId();
-            var upload = await _excelService.UploadExcelAsync(request, userId);
-            
-            // Convert to frontend-compatible response
-            var frontendData = await ConvertToFrontendExcelData(upload);
-            
-            return Ok(new FrontendExcelUploadResponse 
-            { 
-                Success = true, 
-                Data = frontendData 
-            });
-        }
-        catch (ArgumentException ex)
-        {
-            return Ok(new FrontendExcelUploadResponse 
-            { 
-                Success = false, 
-                Error = ex.Message 
-            });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error uploading Excel file");
-            return Ok(new FrontendExcelUploadResponse 
-            { 
-                Success = false, 
-                Error = "An error occurred while uploading Excel file" 
-            });
+            _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error getting Excel data for tab {TabId}: {Message}", tabId, ex.Message);
+            return StatusCode(500, ApiResponse<FrontendExcelData>.ErrorResult($"An error occurred while getting Excel data: {ex.Message}"));
         }
     }
 
     [HttpPost("process/{uploadId}")]
-    public async Task<ActionResult<ExcelProcessingResultDto>> ProcessExcel(Guid uploadId, [FromBody] ProcessExcelRequest request)
+    public async Task<ActionResult<ApiResponse<object>>> ProcessExcelUpload(Guid uploadId)
     {
         try
         {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
+            _logger.LogInformation("🔄 [EXCEL-CONTROLLER] Processing Excel upload {UploadId}", uploadId);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Upload ID type: {Type}", uploadId.GetType().Name);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Upload ID value: {Value}", uploadId.ToString());
 
             var userId = GetCurrentUserId();
-            var result = await _excelService.ProcessExcelAsync(uploadId, request, userId);
-            return Ok(result);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error processing Excel file {UploadId}", uploadId);
-            return StatusCode(500, new { message = "An error occurred while processing Excel file" });
-        }
-    }
-
-    [HttpGet("uploads")]
-    public async Task<ActionResult<IEnumerable<ExcelUploadDto>>> GetExcelUploads([FromQuery] Guid? letterTypeId = null)
-    {
-        try
-        {
-            var uploads = await _excelService.GetExcelUploadsAsync(letterTypeId);
-            return Ok(uploads);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting Excel uploads");
-            return StatusCode(500, new { message = "An error occurred while getting Excel uploads" });
-        }
-    }
-
-    [HttpGet("uploads/{id}")]
-    public async Task<ActionResult<ExcelUploadDto>> GetExcelUpload(Guid id)
-    {
-        try
-        {
-            var upload = await _excelService.GetExcelUploadAsync(id);
-            return Ok(upload);
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting Excel upload {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while getting Excel upload" });
-        }
-    }
-
-    [HttpDelete("uploads/{id}")]
-    public async Task<ActionResult> DeleteExcelUpload(Guid id)
-    {
-        try
-        {
-            var userId = GetCurrentUserId();
-            await _excelService.DeleteExcelUploadAsync(id, userId);
-            return Ok(new { message = "Excel upload deleted successfully" });
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error deleting Excel upload {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while deleting Excel upload" });
-        }
-    }
-
-    [HttpGet("uploads/{id}/preview")]
-    public async Task<ActionResult<ExcelPreviewDto>> PreviewExcel(Guid id, [FromQuery] int maxRows = 100)
-    {
-        try
-        {
-            var preview = await _excelService.PreviewExcelAsync(id, maxRows);
-            return Ok(preview);
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error previewing Excel file {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while previewing Excel file" });
-        }
-    }
-
-    [HttpGet("uploads/{id}/headers")]
-    public async Task<ActionResult<IEnumerable<string>>> GetExcelHeaders(Guid id)
-    {
-        try
-        {
-            var headers = await _excelService.GetExcelHeadersAsync(id);
-            return Ok(headers);
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting Excel headers for upload {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while getting Excel headers" });
-        }
-    }
-
-    [HttpPost("uploads/{id}/validate")]
-    public async Task<ActionResult<ExcelValidationResultDto>> ValidateExcel(Guid id, [FromBody] ValidateExcelRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var result = await _excelService.ValidateExcelAsync(id, request);
-            return Ok(result);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error validating Excel file {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while validating Excel file" });
-        }
-    }
-
-    [HttpPost("uploads/{id}/map-fields")]
-    public async Task<ActionResult<FieldMappingResultDto>> MapFields(Guid id, [FromBody] MapFieldsRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var result = await _excelService.MapFieldsAsync(id, request);
-            return Ok(result);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error mapping fields for Excel upload {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while mapping fields" });
-        }
-    }
-
-    [HttpPost("uploads/{id}/import")]
-    public async Task<ActionResult<ImportResultDto>> ImportData(Guid id, [FromBody] ImportDataRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var userId = GetCurrentUserId();
-            var result = await _excelService.ImportDataAsync(id, request, userId);
-            return Ok(result);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error importing data from Excel upload {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while importing data" });
-        }
-    }
-
-    [HttpGet("uploads/{id}/download")]
-    public async Task<IActionResult> DownloadExcel(Guid id, [FromQuery] string format = "xlsx")
-    {
-        try
-        {
-            var stream = await _excelService.DownloadExcelAsync(id, format);
-            return File(stream, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", $"excel_{id}.{format}");
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error downloading Excel file {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while downloading Excel file" });
-        }
-    }
-
-    [HttpGet("templates")]
-    public async Task<ActionResult<IEnumerable<ExcelTemplateDto>>> GetExcelTemplates([FromQuery] Guid? letterTypeId = null)
-    {
-        try
-        {
-            var templates = await _excelService.GetExcelTemplatesAsync(letterTypeId);
-            return Ok(templates);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting Excel templates");
-            return StatusCode(500, new { message = "An error occurred while getting Excel templates" });
-        }
-    }
-
-    [HttpPost("templates")]
-    [Authorize(Roles = "Admin")]
-    public async Task<ActionResult<ExcelTemplateDto>> CreateExcelTemplate([FromBody] CreateExcelTemplateRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var userId = GetCurrentUserId();
-            var template = await _excelService.CreateExcelTemplateAsync(request, userId);
-            return Ok(template);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error creating Excel template");
-            return StatusCode(500, new { message = "An error occurred while creating Excel template" });
-        }
-    }
-
-    [HttpPut("templates/{id}")]
-    [Authorize(Roles = "Admin")]
-    public async Task<ActionResult<ExcelTemplateDto>> UpdateExcelTemplate(Guid id, [FromBody] UpdateExcelTemplateRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var userId = GetCurrentUserId();
-            var template = await _excelService.UpdateExcelTemplateAsync(id, request, userId);
-            return Ok(template);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error updating Excel template {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while updating Excel template" });
-        }
-    }
-
-    [HttpDelete("templates/{id}")]
-    [Authorize(Roles = "Admin")]
-    public async Task<ActionResult> DeleteExcelTemplate(Guid id)
-    {
-        try
-        {
-            var userId = GetCurrentUserId();
-            await _excelService.DeleteExcelTemplateAsync(id, userId);
-            return Ok(new { message = "Excel template deleted successfully" });
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error deleting Excel template {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while deleting Excel template" });
-        }
-    }
-
-    [HttpGet("analytics")]
-    public async Task<ActionResult<ExcelAnalyticsDto>> GetExcelAnalytics([FromQuery] Guid? letterTypeId = null, [FromQuery] DateTime? fromDate = null, [FromQuery] DateTime? toDate = null)
-    {
-        try
-        {
-            var analytics = await _excelService.GetExcelAnalyticsAsync(letterTypeId, fromDate, toDate);
-            return Ok(analytics);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting Excel analytics");
-            return StatusCode(500, new { message = "An error occurred while getting Excel analytics" });
-        }
-    }
-
-    private async Task<FrontendExcelData> ConvertToFrontendExcelData(ExcelUploadDto upload)
-    {
-        var headers = new List<string>();
-        var data = new List<Dictionary<string, object>>();
-
-        try
-        {
-            // Try to get data from dynamic table first
-            var tableName = await _dynamicTableService.GetTableNameForLetterTypeAsync(upload.LetterTypeDefinitionId);
-            if (!string.IsNullOrEmpty(tableName))
-            {
-                _logger.LogInformation("📊 [EXCEL-CONTROLLER] Getting data from dynamic table: {TableName}", tableName);
-                var tableData = await _dynamicTableService.GetDataFromDynamicTableAsync(tableName, 0, 1000);
-                
-                if (tableData.Any())
-                {
-                    // Extract headers from the first row
-                    headers = tableData.First().Keys.ToList();
-                    data = tableData;
-                    _logger.LogInformation("✅ [EXCEL-CONTROLLER] Retrieved {RowCount} rows from dynamic table", data.Count);
-                }
-            }
-            else
-            {
-                _logger.LogWarning("⚠️ [EXCEL-CONTROLLER] No dynamic table found for letter type {LetterTypeId}", upload.LetterTypeDefinitionId);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error getting data from dynamic table for upload {UploadId}", upload.Id);
+            var request = new ProcessExcelRequest { UploadId = uploadId };
             
-            // Fallback to parsing ParsedData if dynamic table fails
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Request UploadId: {UploadId}", request.UploadId);
+            
+            var result = await _excelService.ProcessExcelFileAsync(request, userId);
+            
+            _logger.LogInformation("✅ [EXCEL-CONTROLLER] Successfully processed Excel upload {UploadId}", uploadId);
+            return Ok(ApiResponse<object>.SuccessResult("Excel data processed successfully"));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error processing Excel upload {UploadId}: {Message}", uploadId, ex.Message);
+            return StatusCode(500, ApiResponse<object>.ErrorResult($"An error occurred while processing Excel data: {ex.Message}"));
+        }
+    }
+
+    [HttpDelete("tab/{tabId}")]
+    public async Task<ActionResult<ApiResponse<object>>> DeleteExcelDataForTab(string tabId)
+    {
+        try
+        {
+            _logger.LogInformation("🗑️ [EXCEL-CONTROLLER] Deleting Excel data for tab {TabId}", tabId);
+
+            if (!Guid.TryParse(tabId, out var tabGuid))
+            {
+                _logger.LogError("❌ [EXCEL-CONTROLLER] Invalid tab ID format: {TabId}", tabId);
+                return BadRequest(ApiResponse<object>.ErrorResult("Invalid tab ID format"));
+            }
+
+            // Get Excel uploads for the tab and delete them
+            var uploads = await _excelService.GetExcelUploadsAsync(tabGuid);
+            foreach (var upload in uploads)
+            {
+                await _excelService.DeleteExcelUploadAsync(upload.Id, GetCurrentUserId());
+            }
+            
+            _logger.LogInformation("✅ [EXCEL-CONTROLLER] Successfully deleted Excel data for tab {TabId}", tabId);
+            return Ok(ApiResponse<object>.SuccessResult(new { }, "Excel data deleted successfully"));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error deleting Excel data for tab {TabId}", tabId);
+            return StatusCode(500, ApiResponse<object>.ErrorResult("An error occurred while deleting Excel data"));
+        }
+    }
+
+    private FrontendExcelData ConvertToFrontendExcelData(ExcelUploadDto upload, List<Dictionary<string, object>>? tableData = null)
+    {
+        try
+        {
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Converting upload DTO to frontend data - ID: {Id}", upload.Id);
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Upload DTO ID is empty: {IsEmpty}", upload.Id == Guid.Empty);
+            
+            // Try to parse the ParsedData if it exists
             if (!string.IsNullOrEmpty(upload.ParsedData))
             {
-                try
+                var parsedData = JsonSerializer.Deserialize<Dictionary<string, object>>(upload.ParsedData);
+                if (parsedData != null && parsedData.ContainsKey("Columns"))
                 {
-                    var parsedData = JsonSerializer.Deserialize<Dictionary<string, object>>(upload.ParsedData);
-                    if (parsedData != null && parsedData.ContainsKey("TableName"))
+                    var columns = JsonSerializer.Deserialize<List<Dictionary<string, object>>>(parsedData["Columns"].ToString() ?? "[]");
+                    var headers = columns?.Select(c => c["ColumnName"]?.ToString() ?? "").ToList() ?? new List<string>();
+                    
+                    var result = new FrontendExcelData
                     {
-                        _logger.LogInformation("🔄 [EXCEL-CONTROLLER] Fallback: Using table name from ParsedData: {TableName}", parsedData["TableName"]);
-                        // This is the new format, data is already in the dynamic table
-                        // Return empty data as the table exists but we couldn't query it
-                    }
+                        Id = upload.Id,
+                        Headers = headers,
+                        Data = tableData ?? new List<Dictionary<string, object>>(), // Use provided table data or empty list
+                        FileName = upload.FileName,
+                        FileSize = upload.FileSize,
+                        UploadedAt = upload.CreatedAt
+                    };
+                    
+                    _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Created frontend data with ID: {Id}, Data count: {DataCount}", result.Id, result.Data.Count);
+                    return result;
                 }
-                catch (Exception fallbackEx)
-                {
-                    _logger.LogWarning(fallbackEx, "Error parsing fallback Excel data for upload {UploadId}", upload.Id);
-                }
             }
-        }
-
-        return new FrontendExcelData
-        {
-            Id = upload.Id,
-            Headers = headers,
-            Data = data,
-            FileName = upload.FileName,
-            FileSize = upload.FileSize,
-            UploadedAt = upload.CreatedAt
-        };
-    }
-
-    [HttpGet("data/{uploadId}")]
-    public async Task<ActionResult<ApiResponse<object>>> GetExcelData(Guid uploadId, int skip = 0, int take = 100)
-    {
-        try
-        {
-            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Getting Excel data for upload {UploadId}", uploadId);
-
-            // Get the upload to find the table name
-            var upload = await _excelService.GetExcelUploadAsync(uploadId);
-            if (upload == null)
-            {
-                return NotFound(ApiResponse<object>.ErrorResult("Excel upload not found"));
-            }
-
-            // Parse the ParsedData to get table name
-            if (string.IsNullOrEmpty(upload.ParsedData))
-            {
-                return BadRequest(ApiResponse<object>.ErrorResult("Excel data not processed yet"));
-            }
-
-            var parsedData = JsonSerializer.Deserialize<Dictionary<string, object>>(upload.ParsedData);
-            if (parsedData == null || !parsedData.ContainsKey("TableName"))
-            {
-                return BadRequest(ApiResponse<object>.ErrorResult("Invalid parsed data format"));
-            }
-
-            var tableName = parsedData["TableName"].ToString();
-            if (string.IsNullOrEmpty(tableName))
-            {
-                return BadRequest(ApiResponse<object>.ErrorResult("Table name not found"));
-            }
-
-            // Get data from dynamic table
-            var data = await _excelService.GetDataFromDynamicTableAsync(tableName, skip, take);
             
-            _logger.LogInformation("✅ [EXCEL-CONTROLLER] Retrieved {RowCount} rows from table {TableName}", data.Count, tableName);
-
-            return Ok(ApiResponse<object>.SuccessResult(new
+            // Fallback to empty data if no parsed data available
+            var fallbackResult = new FrontendExcelData
             {
-                TableName = tableName,
-                Data = data,
-                TotalRows = upload.ProcessedRows,
-                Skip = skip,
-                Take = take
-            }));
+                Id = upload.Id,
+                Headers = new List<string>(),
+                Data = tableData ?? new List<Dictionary<string, object>>(),
+                FileName = upload.FileName,
+                FileSize = upload.FileSize,
+                UploadedAt = upload.CreatedAt
+            };
+            
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Created fallback frontend data with ID: {Id}, Data count: {DataCount}", fallbackResult.Id, fallbackResult.Data.Count);
+            return fallbackResult;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "❌ [EXCEL-CONTROLLER] Error getting Excel data for upload {UploadId}", uploadId);
-            return StatusCode(500, ApiResponse<object>.ErrorResult("Internal server error"));
+            _logger.LogError(ex, "Error converting Excel upload to frontend data");
+            var errorResult = new FrontendExcelData
+            {
+                Id = upload.Id,
+                Headers = new List<string>(),
+                Data = tableData ?? new List<Dictionary<string, object>>(),
+                FileName = upload.FileName,
+                FileSize = upload.FileSize,
+                UploadedAt = upload.CreatedAt
+            };
+            
+            _logger.LogInformation("🔍 [EXCEL-CONTROLLER] Created error fallback frontend data with ID: {Id}, Data count: {DataCount}", errorResult.Id, errorResult.Data.Count);
+            return errorResult;
         }
     }
 

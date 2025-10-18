@@ -67,6 +67,55 @@ dist/
 *.tgz
 *.tar.gz
 
+# .NET Core
+bin/
+obj/
+*.user
+*.suo
+*.cache
+*.dll
+*.pdb
+*.exe
+*.log
+*.vspscc
+*.vssscc
+.builds
+*.pidb
+*.svclog
+*.scc
+*.publish
+publish/
+**/bin/
+**/obj/
+**/publish/
+**/publish/publish/
+**/publish/publish/publish/
+**/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/
+**/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/publish/
+
+# .NET Core specific
+*.nupkg
+*.snupkg
+project.lock.json
+project.fragment.lock.json
+artifacts/
+**/Properties/launchSettings.json
+
+# Uploads and user data
+uploads/
+**/uploads/
+**/uploads/**
+
 # Temporary files
 *.tmp
 *.temp

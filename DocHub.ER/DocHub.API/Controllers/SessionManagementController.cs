@@ -58,21 +58,6 @@ public class SessionManagementController : ControllerBase
         }
     }
 
-    [HttpGet("my-sessions")]
-    public async Task<ActionResult<ApiResponse<List<UserSessionDto>>>> GetMySessions()
-    {
-        try
-        {
-            var currentUserId = GetCurrentUserId();
-            var sessions = await _sessionManagementService.GetUserSessionsAsync(Guid.Parse(currentUserId));
-            return Ok(ApiResponse<List<UserSessionDto>>.SuccessResult(sessions));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting current user sessions");
-            return StatusCode(500, ApiResponse<List<UserSessionDto>>.ErrorResult("An error occurred while getting your sessions"));
-        }
-    }
 
     [HttpPost("terminate-session/{sessionId}")]
     [Authorize(Roles = "Admin")]
@@ -123,28 +108,6 @@ public class SessionManagementController : ControllerBase
         }
     }
 
-    [HttpPost("terminate-my-other-sessions")]
-    public async Task<ActionResult<ApiResponse<string>>> TerminateMyOtherSessions()
-    {
-        try
-        {
-            var currentUserId = GetCurrentUserId();
-            var currentSessionId = GetCurrentSessionId();
-            
-            var result = await _sessionManagementService.TerminateAllUserSessionsAsync(Guid.Parse(currentUserId), "User requested", currentUserId, true);
-            if (result)
-            {
-                return Ok(ApiResponse<string>.SuccessResult("Other sessions terminated successfully"));
-            }
-
-            return BadRequest(ApiResponse<string>.ErrorResult("Failed to terminate other sessions"));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error terminating current user's other sessions");
-            return StatusCode(500, ApiResponse<string>.ErrorResult("An error occurred while terminating other sessions"));
-        }
-    }
 
     [HttpGet("session-stats")]
     [Authorize(Roles = "Admin")]
@@ -162,21 +125,6 @@ public class SessionManagementController : ControllerBase
         }
     }
 
-    [HttpPost("cleanup-expired-sessions")]
-    [Authorize(Roles = "Admin")]
-    public async Task<ActionResult<ApiResponse<string>>> CleanupExpiredSessions()
-    {
-        try
-        {
-            var result = await _sessionManagementService.CleanupExpiredSessionsAsync();
-            return Ok(ApiResponse<string>.SuccessResult(result ? "Expired sessions cleanup completed" : "No expired sessions to cleanup"));
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error cleaning up expired sessions");
-            return StatusCode(500, ApiResponse<string>.ErrorResult("An error occurred while cleaning up expired sessions"));
-        }
-    }
 
     // [HttpGet("login-history/{userId}")]
     // [Authorize(Roles = "Admin")]

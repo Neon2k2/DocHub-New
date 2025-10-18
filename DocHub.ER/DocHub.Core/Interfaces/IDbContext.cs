@@ -18,7 +18,6 @@ public interface IDbContext
     DbSet<EmailJob> EmailJobs { get; }
     DbSet<EmailTemplate> EmailTemplates { get; }
     DbSet<AuditLog> AuditLogs { get; }
-    DbSet<WebhookEvent> WebhookEvents { get; }
     DbSet<TableSchema> TableSchemas { get; }
     DbSet<UserSession> UserSessions { get; }
     DbSet<RefreshToken> RefreshTokens { get; }

@@ -2,7 +2,6 @@ using DocHub.Application.Services;
 using DocHub.Core.Interfaces;
 using DocHub.Shared.DTOs.Files;
 using DocHub.Shared.DTOs.Documents;
-using DocHub.Shared.DTOs.Excel;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using System.Security.Claims;
@@ -23,112 +22,7 @@ public class FileController : ControllerBase
         _logger = logger;
     }
 
-    [HttpPost("upload")]
-    public async Task<ActionResult<FileReferenceDto>> UploadFile([FromForm] UploadFileRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var userId = GetCurrentUserId();
-            var fileReference = await _fileService.UploadFileAsync(request, userId);
-            return Ok(fileReference);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error uploading file");
-            return StatusCode(500, new { message = "An error occurred while uploading file" });
-        }
-    }
-
-    [HttpGet("{fileId}/download")]
-    public async Task<IActionResult> DownloadFile(Guid fileId)
-    {
-        try
-        {
-            var stream = await _fileService.DownloadFileAsync(fileId);
-            var fileInfo = await _fileService.GetFileInfoAsync(fileId);
-            
-            return File(stream, fileInfo.MimeType, fileInfo.FileName);
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (FileNotFoundException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error downloading file {FileId}", fileId);
-            return StatusCode(500, new { message = "An error occurred while downloading file" });
-        }
-    }
-
-    [HttpDelete("{fileId}")]
-    public async Task<ActionResult> DeleteFile(Guid fileId)
-    {
-        try
-        {
-            var userId = GetCurrentUserId();
-            await _fileService.DeleteFileAsync(fileId, userId);
-            return Ok(new { message = "File deleted successfully" });
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error deleting file {FileId}", fileId);
-            return StatusCode(500, new { message = "An error occurred while deleting file" });
-        }
-    }
-
-    [HttpGet("{fileId}")]
-    public async Task<ActionResult<FileReferenceDto>> GetFileInfo(Guid fileId)
-    {
-        try
-        {
-            var fileInfo = await _fileService.GetFileInfoAsync(fileId);
-            return Ok(fileInfo);
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting file info {FileId}", fileId);
-            return StatusCode(500, new { message = "An error occurred while getting file info" });
-        }
-    }
-
-    [HttpGet("category/{category}")]
-    public async Task<ActionResult<IEnumerable<FileReferenceDto>>> GetFilesByCategory(string category)
-    {
-        try
-        {
-            var files = await _fileService.GetFilesByCategoryAsync(category);
-            return Ok(files);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting files by category {Category}", category);
-            return StatusCode(500, new { message = "An error occurred while getting files" });
-        }
-    }
-
     [HttpPost("templates")]
-    [Authorize(Roles = "Admin")]
     public async Task<ActionResult<DocumentTemplateDto>> UploadTemplate([FromForm] UploadTemplateRequest request)
     {
         try
@@ -154,11 +48,11 @@ public class FileController : ControllerBase
     }
 
     [HttpGet("templates")]
-    public async Task<ActionResult<IEnumerable<DocumentTemplateDto>>> GetTemplates()
+    public async Task<ActionResult<IEnumerable<DocumentTemplateDto>>> GetTemplates([FromQuery] string? tabId = null)
     {
         try
         {
-            var templates = await _fileService.GetTemplatesAsync();
+            var templates = await _fileService.GetTemplatesAsync(tabId);
             return Ok(templates);
         }
         catch (Exception ex)
@@ -174,37 +68,16 @@ public class FileController : ControllerBase
         try
         {
             var template = await _fileService.GetTemplateAsync(id);
+            if (template == null)
+            {
+                return NotFound(new { message = "Template not found" });
+            }
             return Ok(template);
         }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting template {Id}", id);
+            _logger.LogError(ex, "Error getting template {TemplateId}", id);
             return StatusCode(500, new { message = "An error occurred while getting template" });
-        }
-    }
-
-    [HttpDelete("templates/{id}")]
-    [Authorize(Roles = "Admin")]
-    public async Task<ActionResult> DeleteTemplate(Guid id)
-    {
-        try
-        {
-            var userId = GetCurrentUserId();
-            await _fileService.DeleteTemplateAsync(id, userId);
-            return Ok(new { message = "Template deleted successfully" });
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error deleting template {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while deleting template" });
         }
     }
 
@@ -222,7 +95,7 @@ public class FileController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error extracting placeholders from template {Id}", id);
+            _logger.LogError(ex, "Error extracting placeholders from template {TemplateId}", id);
             return StatusCode(500, new { message = "An error occurred while extracting placeholders" });
         }
     }
@@ -273,7 +146,28 @@ public class FileController : ControllerBase
         try
         {
             var signature = await _fileService.GetSignatureAsync(id);
+            if (signature == null)
+            {
+                return NotFound(new { message = "Signature not found" });
+            }
             return Ok(signature);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting signature {SignatureId}", id);
+            return StatusCode(500, new { message = "An error occurred while getting signature" });
+        }
+    }
+
+    [HttpDelete("templates/{id}")]
+    [Authorize(Roles = "Admin")]
+    public async Task<ActionResult> DeleteTemplate(Guid id)
+    {
+        try
+        {
+            var userId = GetCurrentUserId();
+            await _fileService.DeleteTemplateAsync(id, userId);
+            return NoContent();
         }
         catch (ArgumentException ex)
         {
@@ -281,8 +175,8 @@ public class FileController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting signature {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while getting signature" });
+            _logger.LogError(ex, "Error deleting template {TemplateId}", id);
+            return StatusCode(500, new { message = "An error occurred while deleting template" });
         }
     }
 
@@ -294,7 +188,7 @@ public class FileController : ControllerBase
         {
             var userId = GetCurrentUserId();
             await _fileService.DeleteSignatureAsync(id, userId);
-            return Ok(new { message = "Signature deleted successfully" });
+            return NoContent();
         }
         catch (ArgumentException ex)
         {
@@ -302,13 +196,13 @@ public class FileController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error deleting signature {Id}", id);
+            _logger.LogError(ex, "Error deleting signature {SignatureId}", id);
             return StatusCode(500, new { message = "An error occurred while deleting signature" });
         }
     }
 
-    [HttpPost("excel")]
-    public async Task<ActionResult<ExcelUploadDto>> UploadExcel([FromForm] UploadExcelRequest request)
+    [HttpPost("upload")]
+    public async Task<ActionResult<FileReferenceDto>> UploadFile([FromForm] UploadFileRequest request)
     {
         try
         {
@@ -318,8 +212,8 @@ public class FileController : ControllerBase
             }
 
             var userId = GetCurrentUserId();
-            var excelUpload = await _fileService.UploadExcelAsync(request, userId);
-            return Ok(excelUpload);
+            var fileReference = await _fileService.UploadFileAsync(request, userId);
+            return Ok(fileReference);
         }
         catch (ArgumentException ex)
         {
@@ -327,97 +221,24 @@ public class FileController : ControllerBase
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error uploading Excel file");
-            return StatusCode(500, new { message = "An error occurred while uploading Excel file" });
+            _logger.LogError(ex, "Error uploading file");
+            return StatusCode(500, new { message = "An error occurred while uploading file" });
         }
     }
 
-    [HttpGet("excel")]
-    public async Task<ActionResult<IEnumerable<ExcelUploadDto>>> GetExcelUploads([FromQuery] Guid? letterTypeId = null)
+    [HttpPost("cleanup/expired-signatures")]
+    [Authorize(Roles = "Admin")]
+    public async Task<ActionResult> CleanupExpiredSignatures()
     {
         try
         {
-            var uploads = await _fileService.GetExcelUploadsAsync(letterTypeId);
-            return Ok(uploads);
+            await _fileService.CleanupExpiredSignaturesAsync();
+            return Ok(new { message = "Expired signatures cleanup completed successfully" });
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting Excel uploads");
-            return StatusCode(500, new { message = "An error occurred while getting Excel uploads" });
-        }
-    }
-
-    [HttpGet("excel/{id}")]
-    public async Task<ActionResult<ExcelUploadDto>> GetExcelUpload(Guid id)
-    {
-        try
-        {
-            var upload = await _fileService.GetExcelUploadAsync(id);
-            return Ok(upload);
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting Excel upload {Id}", id);
-            return StatusCode(500, new { message = "An error occurred while getting Excel upload" });
-        }
-    }
-
-    [HttpPost("{fileId}/process")]
-    public async Task<ActionResult<byte[]>> ProcessFile(Guid fileId, [FromBody] ProcessFileRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var processedData = await _fileService.ProcessFileAsync(fileId, request.ProcessingOptions ?? string.Empty);
-            return Ok(new { data = processedData });
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error processing file {FileId}", fileId);
-            return StatusCode(500, new { message = "An error occurred while processing file" });
-        }
-    }
-
-    [HttpPost("validate")]
-    public async Task<ActionResult<bool>> ValidateFile([FromForm] IFormFile file, [FromQuery] string category)
-    {
-        try
-        {
-            var isValid = await _fileService.ValidateFileAsync(file, category);
-            return Ok(new { isValid });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error validating file");
-            return StatusCode(500, new { message = "An error occurred while validating file" });
-        }
-    }
-
-    [HttpPost("hash")]
-    public async Task<ActionResult<string>> GenerateFileHash([FromForm] IFormFile file)
-    {
-        try
-        {
-            using var stream = file.OpenReadStream();
-            var hash = await _fileService.GenerateFileHashAsync(stream);
-            return Ok(new { hash });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error generating file hash");
-            return StatusCode(500, new { message = "An error occurred while generating file hash" });
+            _logger.LogError(ex, "Error during expired signatures cleanup");
+            return StatusCode(500, new { message = "An error occurred during cleanup" });
         }
     }
 

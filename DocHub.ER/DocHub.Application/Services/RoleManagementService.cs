@@ -10,22 +10,19 @@ namespace DocHub.Application.Services;
 
 public class RoleManagementService : IRoleManagementService
 {
-    private readonly IDbContext _dbContext;
-    private readonly IRepository<Role> _roleRepository;
-    private readonly IRepository<Permission> _permissionRepository;
-    private readonly IRepository<RolePermission> _rolePermissionRepository;
-    private readonly IRepository<UserRole> _userRoleRepository;
+    private readonly IRoleRepository _roleRepository;
+    private readonly IPermissionRepository _permissionRepository;
+    private readonly IRolePermissionRepository _rolePermissionRepository;
+    private readonly IUserRoleRepository _userRoleRepository;
     private readonly ILogger<RoleManagementService> _logger;
 
     public RoleManagementService(
-        IDbContext dbContext,
-        IRepository<Role> roleRepository,
-        IRepository<Permission> permissionRepository,
-        IRepository<RolePermission> rolePermissionRepository,
-        IRepository<UserRole> userRoleRepository,
+        IRoleRepository roleRepository,
+        IPermissionRepository permissionRepository,
+        IRolePermissionRepository rolePermissionRepository,
+        IUserRoleRepository userRoleRepository,
         ILogger<RoleManagementService> logger)
     {
-        _dbContext = dbContext;
         _roleRepository = roleRepository;
         _permissionRepository = permissionRepository;
         _rolePermissionRepository = rolePermissionRepository;
@@ -39,15 +36,8 @@ public class RoleManagementService : IRoleManagementService
         {
             _logger.LogInformation("🔍 [ROLE-SERVICE] Starting GetRolesAsync with request: {@Request}", request);
             
-            // Debug: Check if DbContext is null
-            if (_dbContext == null)
-            {
-                _logger.LogError("❌ [ROLE-SERVICE] DbContext is null!");
-                throw new InvalidOperationException("DbContext is not available");
-            }
-
-            // Debug: Check if Roles DbSet is null
-            if (_dbContext.Roles == null)
+            // Debug: Check if Roles repository is null
+            if (_roleRepository == null)
             {
                 _logger.LogError("❌ [ROLE-SERVICE] DbContext.Roles is null!");
                 throw new InvalidOperationException("Roles DbSet is not available");
@@ -55,43 +45,42 @@ public class RoleManagementService : IRoleManagementService
 
             _logger.LogInformation("🔍 [ROLE-SERVICE] DbContext and Roles DbSet are available, building query...");
             
-            var query = _dbContext.Roles
+            var baseQuery = _roleRepository.GetQueryable()
                 .Include(r => r.RolePermissions)
                 .ThenInclude(rp => rp.Permission)
-                .Include(r => r.UserRoles)
-                .AsQueryable();
+                .Include(r => r.UserRoles) as IQueryable<Role>;
                 
             _logger.LogInformation("🔍 [ROLE-SERVICE] Query built successfully, applying filters...");
 
             // Apply filters
             if (!string.IsNullOrEmpty(request.SearchTerm))
             {
-                query = query.Where(r => r.Name.Contains(request.SearchTerm) || 
+                baseQuery = baseQuery.Where(r => r.Name.Contains(request.SearchTerm) || 
                                        (r.Description != null && r.Description.Contains(request.SearchTerm)));
             }
 
             if (request.IsActive.HasValue)
             {
-                query = query.Where(r => r.IsActive == request.IsActive.Value);
+                baseQuery = baseQuery.Where(r => r.IsActive == request.IsActive.Value);
             }
 
             // Apply sorting
-            query = request.SortBy?.ToLower() switch
+            baseQuery = request.SortBy?.ToLower() switch
             {
-                "name" => request.SortDirection?.ToLower() == "desc" ? query.OrderByDescending(r => r.Name) : query.OrderBy(r => r.Name),
-                "createdat" => request.SortDirection?.ToLower() == "desc" ? query.OrderByDescending(r => r.CreatedAt) : query.OrderBy(r => r.CreatedAt),
-                "updatedat" => request.SortDirection?.ToLower() == "desc" ? query.OrderByDescending(r => r.UpdatedAt) : query.OrderBy(r => r.UpdatedAt),
-                _ => query.OrderBy(r => r.Name)
+                "name" => request.SortDirection?.ToLower() == "desc" ? baseQuery.OrderByDescending(r => r.Name) : baseQuery.OrderBy(r => r.Name),
+                "createdat" => request.SortDirection?.ToLower() == "desc" ? baseQuery.OrderByDescending(r => r.CreatedAt) : baseQuery.OrderBy(r => r.CreatedAt),
+                "updatedat" => request.SortDirection?.ToLower() == "desc" ? baseQuery.OrderByDescending(r => r.UpdatedAt) : baseQuery.OrderBy(r => r.UpdatedAt),
+                _ => baseQuery.OrderBy(r => r.Name)
             };
 
             _logger.LogInformation("🔍 [ROLE-SERVICE] Executing count query...");
-            var totalCount = await query.CountAsync();
+            var totalCount = await baseQuery.CountAsync();
             _logger.LogInformation("📊 [ROLE-SERVICE] Total roles count: {Count}", totalCount);
 
             _logger.LogInformation("🔍 [ROLE-SERVICE] Executing paginated query with Skip={Skip}, Take={Take}...", 
                 (request.Page - 1) * request.PageSize, request.PageSize);
                 
-            var roles = await query
+            var roles = await baseQuery
                 .Skip((request.Page - 1) * request.PageSize)
                 .Take(request.PageSize)
                 .Select(r => new RoleDto
@@ -140,7 +129,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            var role = await _dbContext.Roles
+            var role = await _roleRepository.GetQueryable()
                 .Include(r => r.RolePermissions)
                 .ThenInclude(rp => rp.Permission)
                 .Include(r => r.UserRoles)
@@ -196,7 +185,7 @@ public class RoleManagementService : IRoleManagementService
             };
 
             await _roleRepository.AddAsync(role);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             // Assign permissions if provided
             if (request.PermissionIds.Any())
@@ -265,7 +254,7 @@ public class RoleManagementService : IRoleManagementService
                 }
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return await GetRoleByIdAsync(roleId) ?? throw new InvalidOperationException("Failed to retrieve updated role");
         }
@@ -299,7 +288,7 @@ public class RoleManagementService : IRoleManagementService
             }
 
             await _roleRepository.DeleteAsync(role);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return true;
         }
@@ -329,7 +318,7 @@ public class RoleManagementService : IRoleManagementService
             role.UpdatedAt = DateTime.UtcNow;
 
             await _roleRepository.UpdateAsync(role);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return true;
         }
@@ -344,12 +333,12 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            var totalRoles = await _dbContext.Roles.CountAsync();
-            var activeRoles = await _dbContext.Roles.CountAsync(r => r.IsActive);
-            var systemRoles = await _dbContext.Roles.CountAsync(r => r.IsSystemRole);
+            var totalRoles = await _roleRepository.GetQueryable().CountAsync();
+            var activeRoles = await _roleRepository.GetQueryable().CountAsync(r => r.IsActive);
+            var systemRoles = await _roleRepository.GetQueryable().CountAsync(r => r.IsSystemRole);
             var customRoles = totalRoles - systemRoles;
 
-            var rolesByPermission = await _dbContext.RolePermissions
+            var rolesByPermission = await _rolePermissionRepository.GetQueryable()
                 .Include(rp => rp.Permission)
                 .GroupBy(rp => rp.Permission.Category)
                 .ToDictionaryAsync(g => g.Key, g => g.Count());
@@ -374,7 +363,8 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.Permissions
+            var permissions = await _permissionRepository.GetAllAsync();
+            return permissions
                 .Where(p => p.IsActive)
                 .Select(p => new PermissionDto
                 {
@@ -386,7 +376,7 @@ public class RoleManagementService : IRoleManagementService
                 })
                 .OrderBy(p => p.Category)
                 .ThenBy(p => p.Name)
-                .ToListAsync();
+                .ToList();
         }
         catch (Exception ex)
         {
@@ -399,7 +389,8 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.Permissions
+            var permissions = await _permissionRepository.GetAllAsync();
+            return permissions
                 .Where(p => p.IsActive && p.Category == category)
                 .Select(p => new PermissionDto
                 {
@@ -410,7 +401,7 @@ public class RoleManagementService : IRoleManagementService
                     IsGranted = false
                 })
                 .OrderBy(p => p.Name)
-                .ToListAsync();
+                .ToList();
         }
         catch (Exception ex)
         {
@@ -463,7 +454,7 @@ public class RoleManagementService : IRoleManagementService
             };
 
             await _permissionRepository.AddAsync(permission);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return new PermissionDto
             {
@@ -513,7 +504,7 @@ public class RoleManagementService : IRoleManagementService
             permission.UpdatedAt = DateTime.UtcNow;
 
             await _permissionRepository.UpdateAsync(permission);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return new PermissionDto
             {
@@ -549,7 +540,7 @@ public class RoleManagementService : IRoleManagementService
             }
 
             await _permissionRepository.DeleteAsync(permission);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return true;
         }
@@ -595,7 +586,7 @@ public class RoleManagementService : IRoleManagementService
                 await _userRoleRepository.AddAsync(userRole);
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
             return true;
         }
         catch (Exception ex)
@@ -616,7 +607,7 @@ public class RoleManagementService : IRoleManagementService
             }
 
             await _userRoleRepository.DeleteAsync(userRole);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return true;
         }
@@ -694,7 +685,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.Role)
                 .Include(ur => ur.AssignedByUser)
                 .Where(ur => ur.UserId == userId)
@@ -724,7 +715,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.User)
                 .Include(ur => ur.AssignedByUser)
                 .Where(ur => ur.RoleId == roleId)
@@ -769,7 +760,7 @@ public class RoleManagementService : IRoleManagementService
             };
 
             await _rolePermissionRepository.AddAsync(rolePermission);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return true;
         }
@@ -791,7 +782,7 @@ public class RoleManagementService : IRoleManagementService
             }
 
             await _rolePermissionRepository.DeleteAsync(rolePermission);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             return true;
         }
@@ -806,7 +797,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.RolePermissions
+            return await _rolePermissionRepository.GetQueryable()
                 .Include(rp => rp.Permission)
                 .Where(rp => rp.RoleId == roleId)
                 .Select(rp => new PermissionDto
@@ -868,7 +859,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.Role)
                 .ThenInclude(r => r.RolePermissions)
                 .ThenInclude(rp => rp.Permission)
@@ -886,7 +877,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.Role)
                 .Where(ur => ur.UserId == userId && (!ur.ExpiresAt.HasValue || ur.ExpiresAt > DateTime.UtcNow))
                 .AnyAsync(ur => ur.Role.Name == roleName && ur.Role.IsActive);
@@ -902,7 +893,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.Role)
                 .ThenInclude(r => r.RolePermissions)
                 .ThenInclude(rp => rp.Permission)
@@ -923,7 +914,7 @@ public class RoleManagementService : IRoleManagementService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.Role)
                 .Where(ur => ur.UserId == userId && (!ur.ExpiresAt.HasValue || ur.ExpiresAt > DateTime.UtcNow))
                 .Select(ur => ur.Role.Name)
@@ -959,7 +950,7 @@ public class RoleManagementService : IRoleManagementService
                 }
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
             return true;
         }
         catch (Exception ex)
@@ -1013,7 +1004,7 @@ public class RoleManagementService : IRoleManagementService
                 }
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
             return true;
         }
         catch (Exception ex)

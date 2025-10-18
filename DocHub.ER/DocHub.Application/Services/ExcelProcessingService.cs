@@ -1,5 +1,6 @@
 using DocHub.Core.Entities;
 using DocHub.Core.Interfaces;
+using DocHub.Core.Interfaces.Repositories;
 using DocHub.Shared.DTOs.Excel;
 using DocHub.Shared.DTOs.Files;
 using Microsoft.Extensions.Logging;
@@ -14,26 +15,29 @@ namespace DocHub.Application.Services;
 public class ExcelProcessingService : IExcelProcessingService
 {
     private readonly IRepository<ExcelUpload> _excelRepository;
-    private readonly IRepository<LetterTypeDefinition> _letterTypeRepository;
+    private readonly ILetterTypeDefinitionRepository _letterTypeRepository;
     private readonly IFileManagementService _fileManagementService;
     private readonly IDynamicTableService _dynamicTableService;
     private readonly ILogger<ExcelProcessingService> _logger;
-    private readonly IDbContext _dbContext;
+    private readonly IUserRepository _userRepository;
+    private readonly IDbContext _context;
 
     public ExcelProcessingService(
         IRepository<ExcelUpload> excelRepository,
-        IRepository<LetterTypeDefinition> letterTypeRepository,
+        ILetterTypeDefinitionRepository letterTypeRepository,
         IFileManagementService fileManagementService,
         IDynamicTableService dynamicTableService,
         ILogger<ExcelProcessingService> logger,
-        IDbContext dbContext)
+        IUserRepository userRepository,
+        IDbContext context)
     {
         _excelRepository = excelRepository;
         _letterTypeRepository = letterTypeRepository;
         _fileManagementService = fileManagementService;
         _dynamicTableService = dynamicTableService;
         _logger = logger;
-        _dbContext = dbContext;
+        _userRepository = userRepository;
+        _context = context;
     }
 
     public async Task<ExcelUploadDto> ProcessExcelFileAsync(ProcessExcelRequest request, string userId)
@@ -41,6 +45,7 @@ public class ExcelProcessingService : IExcelProcessingService
         try
         {
             _logger.LogInformation("🚀 [EXCEL-PROCESS] Starting Excel file processing for upload {UploadId}", request.UploadId);
+            _logger.LogInformation("🔍 [EXCEL-PROCESS] Looking for upload with ID: {UploadId}", request.UploadId);
 
             var upload = await _excelRepository.GetFirstIncludingAsync(
                 e => e.Id == request.UploadId,
@@ -48,8 +53,16 @@ public class ExcelProcessingService : IExcelProcessingService
                 e => e.LetterTypeDefinition
             );
 
+            _logger.LogInformation("🔍 [EXCEL-PROCESS] Repository lookup result: {Found}", upload != null ? "Found" : "Not Found");
+            if (upload != null)
+            {
+                _logger.LogInformation("🔍 [EXCEL-PROCESS] Found upload: ID={Id}, FileName={FileName}, LetterTypeId={LetterTypeId}", 
+                    upload.Id, upload.File?.FileName, upload.LetterTypeDefinitionId);
+            }
+
             if (upload == null)
             {
+                _logger.LogError("❌ [EXCEL-PROCESS] Excel upload not found for ID: {UploadId}", request.UploadId);
                 throw new ArgumentException("Excel upload not found");
             }
 
@@ -57,25 +70,41 @@ public class ExcelProcessingService : IExcelProcessingService
             var excelData = await ParseExcelDataAsync(request.UploadId);
             _logger.LogInformation("📊 [EXCEL-PROCESS] Parsed {RowCount} rows from Excel", excelData.Rows.Count);
 
-            // Detect column types from the data
-            var columnDefinitions = await _dynamicTableService.DetectColumnTypesAsync(excelData.Rows);
-            _logger.LogInformation("🔍 [EXCEL-PROCESS] Detected {ColumnCount} columns", columnDefinitions.Count);
+            // Get existing dynamic table for this tab (created during tab creation)
+            var tableName = await _dynamicTableService.GetTableNameForLetterTypeAsync(upload.LetterTypeDefinitionId);
+            if (string.IsNullOrEmpty(tableName))
+            {
+                _logger.LogError("❌ [EXCEL-PROCESS] No dynamic table found for letter type {LetterTypeId}. Tab must be created first.", upload.LetterTypeDefinitionId);
+                throw new InvalidOperationException("No dynamic table found for this tab. Please create the tab first.");
+            }
 
-            // Create dynamic table
-            var tableName = await _dynamicTableService.CreateDynamicTableAsync(
-                upload.LetterTypeDefinitionId, 
-                request.UploadId, 
-                columnDefinitions, 
-                excelData.Rows
-            );
+            _logger.LogInformation("🔄 [EXCEL-PROCESS] Using existing table: {TableName}", tableName);
 
-            _logger.LogInformation("✅ [EXCEL-PROCESS] Created dynamic table: {TableName}", tableName);
+            // Map Excel headers to database column names using DynamicField definitions
+            _logger.LogInformation("🔄 [EXCEL-PROCESS] Starting field mapping for letter type {LetterTypeId}", upload.LetterTypeDefinitionId);
+            var mappingResult = await MapExcelDataToDatabaseColumnsAsync(upload.LetterTypeDefinitionId, excelData.Rows);
+            var mappedData = mappingResult.MappedData;
+            var fieldMappings = mappingResult.FieldMappings;
+            
+            _logger.LogInformation("🔄 [EXCEL-PROCESS] Field mapping completed. Mapped {OriginalRowCount} rows to database format", mappedData.Count);
+            _logger.LogInformation("🔗 [EXCEL-PROCESS] Field mappings created: {FieldMappings}", JsonSerializer.Serialize(fieldMappings));
+
+            // Save field mappings to the upload record
+            upload.FieldMappings = JsonSerializer.Serialize(fieldMappings);
+
+            // Insert/Update data in existing table
+            await _dynamicTableService.InsertOrUpdateDataAsync(tableName, mappedData);
 
             // Update upload with table metadata
+            var firstRow = excelData.Rows.FirstOrDefault();
+            var columns = firstRow != null 
+                ? firstRow.Keys.Select(k => new { ColumnName = k, DataType = "string" }).Cast<object>().ToList()
+                : new List<object>();
+                
             upload.ParsedData = JsonSerializer.Serialize(new { 
                 TableName = tableName, 
                 TotalRows = excelData.Rows.Count,
-                Columns = columnDefinitions.Select(c => new { c.ColumnName, c.DataType }).ToList()
+                Columns = columns
             });
             upload.IsProcessed = true;
             upload.ProcessedRows = excelData.Rows.Count;
@@ -83,7 +112,9 @@ public class ExcelProcessingService : IExcelProcessingService
             upload.UpdatedAt = DateTime.UtcNow;
 
             await _excelRepository.UpdateAsync(upload);
-            await _dbContext.SaveChangesAsync();
+            
+            // Save changes to database
+            await _context.SaveChangesAsync();
 
             _logger.LogInformation("🎉 [EXCEL-PROCESS] Successfully processed Excel file {UploadId} into dynamic table {TableName}", request.UploadId, tableName);
 
@@ -376,7 +407,7 @@ public class ExcelProcessingService : IExcelProcessingService
             _logger.LogInformation("🔍 [EXCEL-IMPORT] Found existing table: {TableName}", existingTable);
 
             // Insert data into existing table
-            var success = await _dynamicTableService.InsertDataIntoDynamicTableAsync(existingTable, excelData.Rows);
+            var success = await _dynamicTableService.InsertOrUpdateDataAsync(existingTable, excelData.Rows);
             if (!success)
             {
                 throw new InvalidOperationException("Failed to insert data into existing table");
@@ -394,7 +425,8 @@ public class ExcelProcessingService : IExcelProcessingService
                 Message = "Data inserted into existing table"
             });
 
-            await _dbContext.SaveChangesAsync();
+            // Save changes to database
+            await _context.SaveChangesAsync();
 
             _logger.LogInformation("🎉 [EXCEL-IMPORT] Successfully imported {RowCount} rows into dynamic table {TableName}", 
                 excelData.Rows.Count, existingTable);
@@ -712,21 +744,198 @@ public class ExcelProcessingService : IExcelProcessingService
 
     private string? FindBestHeaderMatch(DynamicField field, List<string> headers)
     {
-        var fieldName = field.DisplayName.ToLowerInvariant();
+        var fieldName = field.FieldName.ToLowerInvariant();
         var fieldKey = field.FieldKey.ToLowerInvariant();
         
-        // Exact match
-        var exactMatch = headers.FirstOrDefault(h => h.ToLowerInvariant() == fieldName || h.ToLowerInvariant() == fieldKey);
-        if (exactMatch != null) return exactMatch;
+        _logger.LogDebug("🔍 [HEADER-MATCH] Looking for match for FieldName='{FieldName}', FieldKey='{FieldKey}'", fieldName, fieldKey);
         
-        // Partial match
+        // Create normalized versions for better matching
+        var normalizedFieldName = NormalizeForMatching(fieldName);
+        var normalizedFieldKey = NormalizeForMatching(fieldKey);
+        
+        _logger.LogDebug("🔍 [HEADER-MATCH] Normalized FieldName='{NormalizedFieldName}', FieldKey='{NormalizedFieldKey}'", normalizedFieldName, normalizedFieldKey);
+        
+        // 1. Direct exact match (case-insensitive) - highest priority
+        var directMatch = headers.FirstOrDefault(h => string.Equals(h, field.FieldName, StringComparison.OrdinalIgnoreCase));
+        if (directMatch != null) 
+        {
+            _logger.LogDebug("✅ [HEADER-MATCH] Found direct exact match: '{DirectMatch}'", directMatch);
+            return directMatch;
+        }
+        
+        // 2. Normalized exact match (highest priority)
+        var exactMatch = headers.FirstOrDefault(h => NormalizeForMatching(h) == normalizedFieldName);
+        if (exactMatch != null) 
+        {
+            _logger.LogDebug("✅ [HEADER-MATCH] Found normalized exact match: '{ExactMatch}'", exactMatch);
+            return exactMatch;
+        }
+        
+        // 2. Exact match with FieldKey
+        var keyExactMatch = headers.FirstOrDefault(h => NormalizeForMatching(h) == normalizedFieldKey);
+        if (keyExactMatch != null) return keyExactMatch;
+        
+        // 3. Fuzzy matching with common variations and synonyms
+        var fuzzyMatch = FindFuzzyMatch(field, headers);
+        if (fuzzyMatch != null) return fuzzyMatch;
+        
+        // 4. Partial matching as fallback
         var partialMatch = headers.FirstOrDefault(h => 
-            h.ToLowerInvariant().Contains(fieldName) || 
-            fieldName.Contains(h.ToLowerInvariant()) ||
-            h.ToLowerInvariant().Contains(fieldKey) ||
-            fieldKey.Contains(h.ToLowerInvariant()));
+        {
+            var normalizedHeader = NormalizeForMatching(h);
+            return normalizedHeader.Contains(normalizedFieldName) || 
+                   normalizedFieldName.Contains(normalizedHeader);
+        });
         
-        return partialMatch;
+        if (partialMatch != null) return partialMatch;
+        
+        // 5. Final fallback with FieldKey
+        return headers.FirstOrDefault(h => 
+        {
+            var normalizedHeader = NormalizeForMatching(h);
+            return normalizedHeader.Contains(normalizedFieldKey) ||
+                   normalizedFieldKey.Contains(normalizedHeader);
+        });
+    }
+
+    private string NormalizeForMatching(string input)
+    {
+        if (string.IsNullOrEmpty(input)) return string.Empty;
+        
+        return input.ToLowerInvariant()
+                   .Replace(" ", "")
+                   .Replace(".", "")
+                   .Replace("-", "")
+                   .Replace("_", "")
+                   .Replace("(", "")
+                   .Replace(")", "")
+                   .Trim();
+    }
+
+    private string? FindFuzzyMatch(DynamicField field, List<string> headers)
+    {
+        var fieldName = field.FieldName.ToLowerInvariant();
+        var fieldKey = field.FieldKey.ToLowerInvariant();
+        
+        // Define common variations and synonyms
+        var variations = GetFieldVariations(fieldName, fieldKey);
+        
+        foreach (var header in headers)
+        {
+            var normalizedHeader = NormalizeForMatching(header);
+            
+            foreach (var variation in variations)
+            {
+                if (normalizedHeader == variation || 
+                    normalizedHeader.Contains(variation) || 
+                    variation.Contains(normalizedHeader))
+                {
+                    return header;
+                }
+            }
+        }
+        
+        return null;
+    }
+
+    private List<string> GetFieldVariations(string fieldName, string fieldKey)
+    {
+        var variations = new List<string>();
+        
+        // Add normalized versions
+        variations.Add(NormalizeForMatching(fieldName));
+        variations.Add(NormalizeForMatching(fieldKey));
+        
+        // Common field variations based on field name patterns
+        var lowerFieldName = fieldName.ToLowerInvariant();
+        var lowerFieldKey = fieldKey.ToLowerInvariant();
+        
+        // Employee Code variations
+        if (lowerFieldName.Contains("emp") && (lowerFieldName.Contains("code") || lowerFieldName.Contains("id")))
+        {
+            variations.AddRange(new[] {
+                "empcode", "empcode", "employeeid", "employeeid", "empid", "empid",
+                "employeecode", "employeecode", "empno", "empno", "staffid", "staffid"
+            });
+        }
+        
+        // Employee Name variations
+        if (lowerFieldName.Contains("emp") && lowerFieldName.Contains("name"))
+        {
+            variations.AddRange(new[] {
+                "empname", "empname", "employeename", "employeename", "name", "name",
+                "fullname", "fullname", "candidatename", "candidatename"
+            });
+        }
+        
+        // Email variations
+        if (lowerFieldName.Contains("email") || lowerFieldName.Contains("mail"))
+        {
+            variations.AddRange(new[] {
+                "email", "email", "mailid", "mailid", "mail", "mail", "e-mail", "email",
+                "emailaddress", "emailaddress"
+            });
+        }
+        
+        // Date of Joining variations
+        if (lowerFieldName.Contains("doj") || lowerFieldName.Contains("join"))
+        {
+            variations.AddRange(new[] {
+                "doj", "doj", "dateofjoining", "dateofjoining", "joindate", "joindate",
+                "startdate", "startdate", "hiredate", "hiredate", "employmentdate", "employmentdate"
+            });
+        }
+        
+        // Last Working Day variations
+        if (lowerFieldName.Contains("lwd") || lowerFieldName.Contains("last") || lowerFieldName.Contains("leave"))
+        {
+            variations.AddRange(new[] {
+                "lwd", "lwd", "lastworkingday", "lastworkingday", "lastworkday", "lastworkday",
+                "leavedate", "leavedate", "enddate", "enddate", "terminationdate", "terminationdate"
+            });
+        }
+        
+        // Designation variations
+        if (lowerFieldName.Contains("designation") || lowerFieldName.Contains("desg"))
+        {
+            variations.AddRange(new[] {
+                "designation", "designation", "desg", "desg", "edesg", "edesg",
+                "title", "title", "position", "position", "role", "role"
+            });
+        }
+        
+        // CTC variations
+        if (lowerFieldName.Contains("ctc") || lowerFieldName.Contains("salary") || lowerFieldName.Contains("cost"))
+        {
+            variations.AddRange(new[] {
+                "ctc", "ctc", "salary", "salary", "costtocompany", "costtocompany",
+                "package", "package", "compensation", "compensation", "pay", "pay"
+            });
+        }
+        
+        // Client variations
+        if (lowerFieldName.Contains("client") || lowerFieldName.Contains("company"))
+        {
+            variations.AddRange(new[] {
+                "client", "client", "company", "company", "clientname", "clientname",
+                "companyname", "companyname", "organization", "organization"
+            });
+        }
+        
+        // Remove duplicates and return
+        return variations.Distinct().ToList();
+    }
+
+    private string SanitizeColumnName(string columnName)
+    {
+        // Remove special characters and replace spaces with underscores
+        var sanitized = System.Text.RegularExpressions.Regex.Replace(columnName, @"[^a-zA-Z0-9_]", "_");
+        
+        // Ensure it starts with a letter or underscore
+        if (char.IsDigit(sanitized[0]))
+            sanitized = "_" + sanitized;
+
+        return sanitized;
     }
 
     private double CalculateMatchConfidence(DynamicField field, string header)
@@ -972,8 +1181,18 @@ public class ExcelProcessingService : IExcelProcessingService
             };
 
             _logger.LogInformation("💾 [EXCEL-UPLOAD] Saving ExcelUpload to database...");
+            _logger.LogInformation("🔍 [EXCEL-UPLOAD] ExcelUpload ID before save: {Id}", excelUpload.Id);
+            _logger.LogInformation("🔍 [EXCEL-UPLOAD] ExcelUpload ID is empty before save: {IsEmpty}", excelUpload.Id == Guid.Empty);
+            
             await _excelRepository.AddAsync(excelUpload);
-            await _dbContext.SaveChangesAsync();
+            
+            // Save changes to database
+            _logger.LogInformation("💾 [EXCEL-UPLOAD] Calling SaveChangesAsync...");
+            await _context.SaveChangesAsync();
+            _logger.LogInformation("✅ [EXCEL-UPLOAD] SaveChangesAsync completed successfully");
+            
+            _logger.LogInformation("🔍 [EXCEL-UPLOAD] ExcelUpload ID after save: {Id}", excelUpload.Id);
+            _logger.LogInformation("🔍 [EXCEL-UPLOAD] ExcelUpload ID is empty after save: {IsEmpty}", excelUpload.Id == Guid.Empty);
             _logger.LogInformation("✅ [EXCEL-UPLOAD] ExcelUpload saved successfully. UploadId: {UploadId}", excelUpload.Id);
 
             _logger.LogInformation("🎉 [EXCEL-UPLOAD] Excel file uploaded successfully. Upload ID: {UploadId}, User: {UserId}", 
@@ -1079,7 +1298,7 @@ public class ExcelProcessingService : IExcelProcessingService
 
             // Delete the upload record
             await _excelRepository.DeleteAsync(upload);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Excel upload {Id} deleted by user {UserId}", id, userId);
         }
@@ -1435,7 +1654,8 @@ public class ExcelProcessingService : IExcelProcessingService
         try
         {
             // Check if the user exists
-            var userExists = await _dbContext.Users.AnyAsync(u => u.Id == Guid.Parse(userId));
+            var user = await _userRepository.GetByIdAsync(Guid.Parse(userId));
+            var userExists = user != null;
             if (userExists)
             {
                 return Guid.Parse(userId);
@@ -1443,7 +1663,8 @@ public class ExcelProcessingService : IExcelProcessingService
             
             // Fallback to admin user
             _logger.LogWarning("User {UserId} not found, using admin user as fallback", userId);
-            var adminUser = await _dbContext.Users.FirstOrDefaultAsync(u => u.Email == "admin@collabera.com");
+            var allUsers = await _userRepository.GetAllAsync();
+            var adminUser = allUsers.FirstOrDefault(u => u.Email == "admin@collabera.com");
             if (adminUser != null)
             {
                 _logger.LogInformation("Using admin user {AdminId} as fallback", adminUser.Id);
@@ -1482,6 +1703,106 @@ public class ExcelProcessingService : IExcelProcessingService
             CreatedAt = upload.CreatedAt,
             UpdatedAt = upload.UpdatedAt
         };
+    }
+
+    private async Task<(List<Dictionary<string, object>> MappedData, Dictionary<string, string> FieldMappings)> MapExcelDataToDatabaseColumnsAsync(Guid letterTypeId, List<Dictionary<string, object>> excelRows)
+    {
+        try
+        {
+            _logger.LogInformation("🔄 [EXCEL-MAPPING] Starting field mapping for letter type {LetterTypeId}", letterTypeId);
+
+            // Get the dynamic fields for this letter type
+            var letterType = await _letterTypeRepository.GetByIdWithFieldsAsync(letterTypeId);
+            if (letterType == null)
+            {
+                _logger.LogError("❌ [EXCEL-MAPPING] Letter type not found: {LetterTypeId}", letterTypeId);
+                throw new ArgumentException("Letter type not found");
+            }
+
+            var dynamicFields = letterType.DynamicFields?.Where(f => f.IsActive).ToList() ?? new List<DynamicField>();
+            _logger.LogInformation("📋 [EXCEL-MAPPING] Found {FieldCount} dynamic fields", dynamicFields.Count);
+            
+            if (dynamicFields.Count == 0)
+            {
+                _logger.LogError("❌ [EXCEL-MAPPING] No dynamic fields found for letter type {LetterTypeId}. Fields must be created first.", letterTypeId);
+                throw new InvalidOperationException($"No dynamic fields found for letter type {letterTypeId}. Please create the tab with fields first.");
+            }
+            
+            // Log the dynamic fields for debugging
+            foreach (var field in dynamicFields)
+            {
+                _logger.LogInformation("🔍 [EXCEL-MAPPING] Dynamic field: FieldKey='{FieldKey}', FieldName='{FieldName}', DisplayName='{DisplayName}'", 
+                    field.FieldKey, field.FieldName, field.DisplayName);
+            }
+
+            if (!excelRows.Any())
+            {
+                _logger.LogWarning("⚠️ [EXCEL-MAPPING] No Excel rows to map");
+                return (new List<Dictionary<string, object>>(), new Dictionary<string, string>());
+            }
+
+            // Create mapping from Excel headers to database column names
+            var excelHeaders = excelRows.First().Keys.ToList();
+            _logger.LogInformation("📋 [EXCEL-MAPPING] Excel headers found: {ExcelHeaders}", string.Join(", ", excelHeaders));
+            var fieldMappings = new Dictionary<string, string>();
+
+            foreach (var field in dynamicFields)
+            {
+                _logger.LogInformation("🔍 [EXCEL-MAPPING] Processing field: FieldKey='{FieldKey}', FieldName='{FieldName}'", 
+                    field.FieldKey, field.FieldName);
+                
+                var bestMatch = FindBestHeaderMatch(field, excelHeaders);
+                if (bestMatch != null)
+                {
+                    var dbColumnName = field.FieldName; // Use FieldName directly as column name
+                    fieldMappings[bestMatch] = dbColumnName;
+                    _logger.LogInformation("✅ [EXCEL-MAPPING] Mapped Excel header '{ExcelHeader}' -> DB column '{DbColumn}' (Field: {FieldKey})", 
+                        bestMatch, dbColumnName, field.FieldKey);
+                }
+                else
+                {
+                    _logger.LogWarning("❌ [EXCEL-MAPPING] No match found for field '{FieldKey}' (FieldName: '{FieldName}')", 
+                        field.FieldKey, field.FieldName);
+                    _logger.LogWarning("🔍 [EXCEL-MAPPING] Available Excel headers: {ExcelHeaders}", string.Join(", ", excelHeaders));
+                }
+            }
+
+            _logger.LogInformation("🔗 [EXCEL-MAPPING] Created {MappingCount} field mappings", fieldMappings.Count);
+
+            // Map the Excel data to database column names
+            var mappedRows = new List<Dictionary<string, object>>();
+            
+            foreach (var row in excelRows)
+            {
+                var mappedRow = new Dictionary<string, object>();
+                
+                foreach (var kvp in row)
+                {
+                    var excelHeader = kvp.Key;
+                    var value = kvp.Value;
+                    
+                    if (fieldMappings.ContainsKey(excelHeader))
+                    {
+                        var dbColumnName = fieldMappings[excelHeader];
+                        mappedRow[dbColumnName] = value;
+                    }
+                    else
+                    {
+                        _logger.LogWarning("⚠️ [EXCEL-MAPPING] No mapping found for Excel column '{ExcelHeader}', skipping", excelHeader);
+                    }
+                }
+                
+                mappedRows.Add(mappedRow);
+            }
+
+            _logger.LogInformation("✅ [EXCEL-MAPPING] Successfully mapped {RowCount} rows", mappedRows.Count);
+            return (mappedRows, fieldMappings);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [EXCEL-MAPPING] Error mapping Excel data to database columns for letter type {LetterTypeId}", letterTypeId);
+            throw;
+        }
     }
 
 }

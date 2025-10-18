@@ -25,7 +25,16 @@ public class GeneratedDocument
     [Required]
     public Guid GeneratedBy { get; set; }
 
+    public Guid? CreatedBy { get; set; }
+
+    public Guid? EmailJobId { get; set; }
+
+    [MaxLength(255)]
+    public string? FileName { get; set; }
+
     public DateTime GeneratedAt { get; set; } = DateTime.UtcNow;
+
+    public DateTime? CreatedAt { get; set; }
 
     [Column(TypeName = "nvarchar(max)")]
     public string? Metadata { get; set; } // JSON

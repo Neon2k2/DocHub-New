@@ -19,6 +19,11 @@ public class Signature
     [Required]
     public Guid FileId { get; set; }
 
+    public Guid? UserId { get; set; }
+
+    [MaxLength(255)]
+    public string? FileName { get; set; }
+
     public bool IsActive { get; set; } = true;
 
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;

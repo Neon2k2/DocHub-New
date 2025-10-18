@@ -109,4 +109,60 @@ public class EmailHistoryController : ControllerBase
             });
         }
     }
+
+    [HttpGet("content/{emailJobId}")]
+    public async Task<IActionResult> GetEmailContent(Guid emailJobId)
+    {
+        try
+        {
+            _logger.LogInformation("Getting email content for job: {EmailJobId}", emailJobId);
+
+            var content = await _emailService.GetEmailContentAsync(emailJobId);
+            
+            return Ok(new ApiResponse<string>
+            {
+                Success = true,
+                Data = content
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting email content for job: {EmailJobId}", emailJobId);
+            return StatusCode(500, new ApiResponse<string>
+            {
+                Success = false,
+                Error = new ApiError { Message = "Failed to get email content" }
+            });
+        }
+    }
+
+    [HttpPost("{tabId}/invalidate-cache")]
+    public ActionResult<ApiResponse<string>> InvalidateEmailHistoryCache(string tabId)
+    {
+        try
+        {
+            _logger.LogInformation("Invalidating email history cache for tab: {TabId}", tabId);
+            
+            // Invalidate all cache keys related to this tab's email history
+            var cacheKeys = new[]
+            {
+                $"email_history:{tabId}:*",
+                $"email_history_list:{tabId}:*",
+                $"email_stats:{tabId}"
+            };
+            
+            foreach (var pattern in cacheKeys)
+            {
+                _cacheService.RemovePattern(pattern);
+            }
+            
+            _logger.LogInformation("Successfully invalidated email history cache for tab: {TabId}", tabId);
+            return Ok(ApiResponse<string>.SuccessResult("Email history cache invalidated successfully"));
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error invalidating email history cache for tab: {TabId}", tabId);
+            return StatusCode(500, ApiResponse<string>.ErrorResult("An error occurred while invalidating cache"));
+        }
+    }
 }

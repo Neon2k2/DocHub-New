@@ -10,7 +10,6 @@ namespace DocHub.Application.Services;
 
 public class DatabaseSeederService
 {
-    private readonly IDbContext _dbContext;
     private readonly IUserRepository _userRepository;
     private readonly IRepository<Role> _roleRepository;
     private readonly IRepository<UserRole> _userRoleRepository;
@@ -18,14 +17,12 @@ public class DatabaseSeederService
     private readonly ILogger<DatabaseSeederService> _logger;
 
     public DatabaseSeederService(
-        IDbContext dbContext,
         IUserRepository userRepository,
         IRepository<Role> roleRepository,
         IRepository<UserRole> userRoleRepository,
         IConfiguration configuration,
         ILogger<DatabaseSeederService> logger)
     {
-        _dbContext = dbContext;
         _userRepository = userRepository;
         _roleRepository = roleRepository;
         _userRoleRepository = userRoleRepository;
@@ -88,7 +85,7 @@ public class DatabaseSeederService
                 }
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
         }
         catch (Exception ex)
         {
@@ -145,7 +142,7 @@ public class DatabaseSeederService
             _logger.LogInformation("Adding admin user to repository...");
             await _userRepository.AddAsync(adminUser);
             _logger.LogInformation("Saving admin user to database...");
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
             _logger.LogInformation("Admin user saved successfully with ID: {UserId}", adminUser.Id);
 
             // Assign Administrator role
@@ -162,7 +159,7 @@ public class DatabaseSeederService
                 };
 
                 await _userRoleRepository.AddAsync(userRole);
-                await _dbContext.SaveChangesAsync();
+                // Repository methods handle saving automatically
 
                 _logger.LogInformation("Created admin user: {Email} with Administrator role", adminEmail);
             }

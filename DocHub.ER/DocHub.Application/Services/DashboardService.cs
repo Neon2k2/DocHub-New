@@ -1,29 +1,37 @@
 using DocHub.Core.Interfaces;
+using DocHub.Core.Interfaces.Repositories;
 using DocHub.Core.Entities;
 using DocHub.Shared.DTOs.Dashboard;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
+using System.Linq.Expressions;
 
 namespace DocHub.Application.Services;
 
 public class DashboardService : IDashboardService
 {
-    private readonly IDbContext _dbContext;
     private readonly ILogger<DashboardService> _logger;
     private readonly ICacheService _cacheService;
+    private readonly IGeneratedDocumentRepository _generatedDocumentRepository;
+    private readonly IEmailJobRepository _emailJobRepository;
+    private readonly IUserRepository _userRepository;
+    private readonly ILetterTypeDefinitionRepository _letterTypeRepository;
 
-    public DashboardService(IDbContext dbContext, ILogger<DashboardService> logger, ICacheService cacheService)
+    public DashboardService(ILogger<DashboardService> logger, ICacheService cacheService, IGeneratedDocumentRepository generatedDocumentRepository, IEmailJobRepository emailJobRepository, IUserRepository userRepository, ILetterTypeDefinitionRepository letterTypeRepository)
     {
-        _dbContext = dbContext;
         _logger = logger;
         _cacheService = cacheService;
+        _generatedDocumentRepository = generatedDocumentRepository;
+        _emailJobRepository = emailJobRepository;
+        _userRepository = userRepository;
+        _letterTypeRepository = letterTypeRepository;
     }
 
     public async Task<DashboardStatsDto> GetDashboardStatsAsync(string module, string? userId = null, bool isAdmin = false)
     {
         try
         {
-            _logger.LogInformation("📊 [DASHBOARD-STATS] Getting dashboard stats for module: {Module}", module);
+            _logger.LogDebug("Getting dashboard stats for module: {Module}, UserId: {UserId}, IsAdmin: {IsAdmin}", module, userId, isAdmin);
 
             var cacheKey = $"dashboard:{module}:{userId ?? "all"}:{isAdmin}";
             
@@ -31,23 +39,39 @@ public class DashboardService : IDashboardService
             var now = DateTime.UtcNow;
             var startOfMonth = new DateTime(now.Year, now.Month, 1);
 
-            _logger.LogInformation("🔄 [DASHBOARD-STATS] Calculating stats for {Module} at {Timestamp}", module, now);
+            _logger.LogDebug("Calculating stats for {Module} at {Timestamp}", module, now);
 
-            // Execute queries in parallel for better performance
-            var userStatsTask = GetUserStatisticsAsync(startOfMonth);
-            var letterTypeStatsTask = GetLetterTypeStatisticsAsync();
-            var documentEmailStatsTask = GetDocumentEmailStatisticsAsync();
-            var recentActivitiesTask = GetRecentActivitiesAsync(userId, isAdmin);
+            // Get user context for role-based filtering
+            var currentUser = userId != null ? await _userRepository.GetByIdAsync(Guid.Parse(userId)) : null;
+            var userDepartment = currentUser?.Department ?? "ER";
+            
+            // Determine data scope based on user role and module
+            var dataScope = DetermineDataScope(module, isAdmin, userDepartment);
+            _logger.LogInformation("📊 [DASHBOARD-FILTER] Data scope determined: {DataScope} for user {UserId} (Admin: {IsAdmin}, Department: {Department})", 
+                dataScope, userId, isAdmin, userDepartment);
 
-            await Task.WhenAll(userStatsTask, letterTypeStatsTask, documentEmailStatsTask, recentActivitiesTask);
+            // Execute queries sequentially to avoid DbContext threading issues
+            var (totalUsers, activeUsers, activeSessions, newJoiningsThisMonth, relievedThisMonth) = await GetUserStatisticsAsync(startOfMonth, dataScope);
+            var (totalLetterTypes, activeLetterTypes) = await GetLetterTypeStatisticsAsync(dataScope);
+            var userGuid = !string.IsNullOrEmpty(userId) && Guid.TryParse(userId, out var parsedUserId)
+                ? parsedUserId
+                : (Guid?)null;
 
-            var (totalUsers, activeUsers, activeSessions, newJoiningsThisMonth, relievedThisMonth) = await userStatsTask;
-            var (totalLetterTypes, activeLetterTypes) = await letterTypeStatsTask;
-            var (totalDocuments, totalEmailJobs, pendingEmails, approvedEmails) = await documentEmailStatsTask;
-            var recentActivities = await recentActivitiesTask;
+            var (totalDocuments, totalEmailJobs, pendingEmails, approvedEmails) = await GetDocumentEmailStatisticsAsync();
+            var recentActivities = await GetRecentActivitiesAsync(userId, isAdmin, dataScope);
             
             // Simple uptime calculation
             var systemUptime = 99.9m;
+
+            // Retention policy constants
+            const int excelRetentionHours = 1;
+            const int generatedRetentionDays = 3;
+            const int documentRetentionDays = 3;
+
+            // Compute current availability counts from disk
+            var excelAvailableCount = CountFilesNewerThan(Path.Combine("uploads", "excel"), TimeSpan.FromHours(excelRetentionHours));
+            var generatedAvailableCount = CountFilesNewerThan(Path.Combine("uploads", "generated"), TimeSpan.FromDays(generatedRetentionDays));
+            var documentsAvailableCount = CountFilesNewerThan(Path.Combine("uploads", "document"), TimeSpan.FromDays(documentRetentionDays));
 
             var stats = new DashboardStatsDto
             {
@@ -59,12 +83,26 @@ public class DashboardService : IDashboardService
                 RelievedThisMonth = relievedThisMonth,
                 TotalProjects = totalLetterTypes,
                 ActiveProjects = activeLetterTypes,
-                TotalHoursThisMonth = (decimal)totalDocuments,
-                BillableHours = (decimal)totalEmailJobs,
-                PendingTimesheets = pendingEmails,
-                ApprovedTimesheets = approvedEmails,
+                TotalHoursThisMonth = 0, // Not applicable for ER module
+                BillableHours = 0, // Not applicable for ER module
+                PendingTimesheets = 0, // Not applicable for ER module
+                ApprovedTimesheets = 0, // Not applicable for ER module
                 TotalRevenue = totalDocuments * 10.0m, // $10 per document
-                RecentActivities = recentActivities
+                // Proper email statistics
+                TotalEmails = totalEmailJobs,
+                PendingEmails = pendingEmails,
+                DeliveredEmails = approvedEmails, // Use approved emails as delivered
+                FailedEmails = totalEmailJobs - pendingEmails - approvedEmails,
+                // Proper document statistics
+                TotalDocuments = totalDocuments,
+                RecentActivities = recentActivities,
+                // Retention policy exposure
+                ExcelRetentionHours = excelRetentionHours,
+                GeneratedRetentionDays = generatedRetentionDays,
+                DocumentRetentionDays = documentRetentionDays,
+                ExcelAvailableCount = excelAvailableCount,
+                GeneratedAvailableCount = generatedAvailableCount,
+                DocumentsAvailableCount = documentsAvailableCount
             };
 
             _logger.LogInformation("✅ [DASHBOARD-STATS] Dashboard stats calculated successfully for module: {Module}", module);
@@ -79,14 +117,37 @@ public class DashboardService : IDashboardService
         }
     }
 
+    private string DetermineDataScope(string module, bool isAdmin, string userDepartment)
+    {
+        // ER Users: Only see ER data regardless of module
+        if (!isAdmin && userDepartment == "ER")
+        {
+            return "ER";
+        }
+        
+        // Admin Users: See data based on current module
+        if (isAdmin)
+        {
+            return module?.ToLower() switch
+            {
+                "er" => "ER",
+                "billing" => "Billing",
+                _ => "ER" // Default to ER
+            };
+        }
+        
+        // Non-admin users in other departments (for future use)
+        return userDepartment;
+    }
+
     public async Task<IEnumerable<DocumentRequestDto>> GetDocumentRequestsAsync(GetDocumentRequestsRequest request)
     {
         try
         {
-            _logger.LogInformation("Getting document requests with filters: DocumentType={DocumentType}, Status={Status}, EmployeeId={EmployeeId}", 
+            _logger.LogInformation("📋 [DOCUMENT-REQUESTS] Getting document requests with filters: DocumentType={DocumentType}, Status={Status}, EmployeeId={EmployeeId}", 
                 request.DocumentType, request.Status, request.EmployeeId);
 
-            var query = _dbContext.GeneratedDocuments.AsQueryable();
+            var query = _generatedDocumentRepository.GetQueryable();
 
             // Apply filters
             if (!string.IsNullOrEmpty(request.DocumentType))
@@ -111,6 +172,18 @@ public class DashboardService : IDashboardService
                 }
             }
 
+            // First, let's check if there are any documents at all
+            var totalDocuments = await _generatedDocumentRepository.CountAsync();
+            _logger.LogInformation("📋 [DOCUMENT-REQUESTS] Total documents in database: {Count}", totalDocuments);
+
+            if (totalDocuments == 0)
+            {
+                _logger.LogInformation("📋 [DOCUMENT-REQUESTS] No documents found in database, returning empty list");
+                return new List<DocumentRequestDto>();
+            }
+
+            _logger.LogDebug("📋 [DOCUMENT-REQUESTS] Query built, executing with pagination: Page={Page}, Limit={Limit}", request.Page, request.Limit);
+
             var documents = await query
                 .Include(gd => gd.LetterTypeDefinition)
                 .Include(gd => gd.GeneratedByUser)
@@ -121,27 +194,30 @@ public class DashboardService : IDashboardService
                 .AsNoTracking() // Improve performance for read-only queries
                 .ToListAsync();
 
+            _logger.LogInformation("📋 [DOCUMENT-REQUESTS] Retrieved {Count} documents from database", documents.Count);
+
             var documentRequests = documents.Select(gd => new DocumentRequestDto
             {
                 Id = gd.Id.ToString(),
                 EmployeeId = gd.ExcelUploadId?.ToString() ?? string.Empty,
-                EmployeeName = gd.GeneratedByUser.FirstName + " " + gd.GeneratedByUser.LastName,
-                DocumentType = gd.LetterTypeDefinition.DisplayName,
+                EmployeeName = gd.GeneratedByUser?.FirstName + " " + gd.GeneratedByUser?.LastName ?? "Unknown User",
+                DocumentType = gd.LetterTypeDefinition?.DisplayName ?? "Unknown Document Type",
                 Status = GetDocumentStatus(gd),
-                RequestedBy = gd.GeneratedByUser.FirstName + " " + gd.GeneratedByUser.LastName,
+                RequestedBy = gd.GeneratedByUser?.FirstName + " " + gd.GeneratedByUser?.LastName ?? "Unknown User",
                 CreatedAt = gd.GeneratedAt,
                 ProcessedAt = gd.EmailJobs.FirstOrDefault()?.SentAt,
                 Comments = gd.Metadata,
                 Metadata = gd.Metadata
             }).ToList();
 
-            _logger.LogInformation("Retrieved {Count} document requests", documentRequests.Count);
+            _logger.LogInformation("✅ [DOCUMENT-REQUESTS] Mapped {Count} document requests", documentRequests.Count);
             return documentRequests;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting document requests");
-            throw;
+            _logger.LogError(ex, "❌ [DOCUMENT-REQUESTS] Error getting document requests");
+            // Return empty list instead of throwing to prevent frontend crashes
+            return new List<DocumentRequestDto>();
         }
     }
 
@@ -152,7 +228,7 @@ public class DashboardService : IDashboardService
             _logger.LogInformation("Getting document request statistics");
 
             // Use a single query with conditional aggregation for better performance
-            var stats = await _dbContext.GeneratedDocuments
+            var stats = await _generatedDocumentRepository.GetQueryable()
                 .GroupBy(gd => 1)
                 .Select(g => new DocumentRequestStatsDto
                 {
@@ -180,22 +256,18 @@ public class DashboardService : IDashboardService
         }
     }
 
-    private async Task<List<ActivityDto>> GetRecentActivitiesAsync(string? userId = null, bool isAdmin = false)
+    private async Task<List<ActivityDto>> GetRecentActivitiesAsync(string? userId = null, bool isAdmin = false, string dataScope = "ER")
     {
         try
         {
+            _logger.LogDebug("📊 [RECENT-ACTIVITIES] Getting recent activities for scope: {DataScope}", dataScope);
             var activities = new List<ActivityDto>();
 
-            // Use parallel queries for better performance
+            // Execute queries sequentially to avoid DbContext concurrency issues
             var userGuid = !string.IsNullOrEmpty(userId) && Guid.TryParse(userId, out var parsed) ? parsed : (Guid?)null;
 
-            var documentsTask = GetRecentDocumentActivitiesAsync(userGuid, isAdmin);
-            var emailsTask = GetRecentEmailActivitiesAsync(userGuid, isAdmin);
-
-            await Task.WhenAll(documentsTask, emailsTask);
-
-            var recentDocuments = await documentsTask;
-            var recentEmails = await emailsTask;
+            var recentDocuments = await GetRecentDocumentActivitiesAsync(userGuid, isAdmin, dataScope);
+            var recentEmails = await GetRecentEmailActivitiesAsync(userId, isAdmin, dataScope);
 
             activities.AddRange(recentDocuments);
             activities.AddRange(recentEmails);
@@ -212,9 +284,9 @@ public class DashboardService : IDashboardService
         }
     }
 
-    private async Task<List<ActivityDto>> GetRecentDocumentActivitiesAsync(Guid? userGuid, bool isAdmin)
+    private async Task<List<ActivityDto>> GetRecentDocumentActivitiesAsync(Guid? userGuid, bool isAdmin, string dataScope = "ER")
     {
-        var documentsQuery = _dbContext.GeneratedDocuments
+        var documentsQuery = _generatedDocumentRepository.GetQueryable()
             .Include(gd => gd.GeneratedByUser)
             .AsQueryable();
 
@@ -243,31 +315,36 @@ public class DashboardService : IDashboardService
             .ToList();
     }
 
-    private async Task<List<ActivityDto>> GetRecentEmailActivitiesAsync(Guid? userGuid, bool isAdmin)
+    public async Task<List<ActivityDto>> GetRecentEmailActivitiesAsync(string? userId = null, bool isAdmin = false, string dataScope = "ER")
     {
-        var emailsQuery = _dbContext.EmailJobs
-            .AsQueryable();
+        var emailsQuery = _emailJobRepository.GetQueryable().AsQueryable();
+
+        var userGuid = !string.IsNullOrEmpty(userId) && Guid.TryParse(userId, out var parsedGuid) ? parsedGuid : (Guid?)null;
 
         if (!isAdmin && userGuid.HasValue)
         {
             emailsQuery = emailsQuery.Where(ej => ej.SentBy == userGuid.Value);
         }
 
+        // Only select essential fields for dashboard
         var recentEmails = await emailsQuery
             .OrderByDescending(ej => ej.CreatedAt)
             .Take(5)
+            .Select(ej => new ActivityDto
+            {
+                Id = ej.Id.ToString(),
+                Type = "email_sent",
+                EmployeeName = ej.RecipientName ?? "Unknown",
+                EmployeeId = ej.RecipientEmail ?? "Unknown",
+                Status = ej.Status,
+                CreatedAt = ej.CreatedAt,
+                ErrorMessage = ej.ErrorMessage,
+                SendGridMessageId = ej.SendGridMessageId
+            })
             .AsNoTracking()
             .ToListAsync();
 
-        return recentEmails.Select(email => new ActivityDto
-        {
-            Id = email.Id.ToString(),
-            Type = "email_sent",
-            EmployeeName = email.RecipientName ?? "Unknown",
-            EmployeeId = email.RecipientEmail ?? "Unknown",
-            Status = email.Status,
-            CreatedAt = email.CreatedAt
-        }).ToList();
+        return recentEmails;
     }
 
     private string GetDocumentStatus(GeneratedDocument document)
@@ -298,6 +375,34 @@ public class DashboardService : IDashboardService
         };
     }
 
+    private int CountFilesNewerThan(string root, TimeSpan maxAge)
+    {
+        try
+        {
+            if (!Directory.Exists(root)) return 0;
+            var cutoff = DateTime.UtcNow - maxAge;
+            var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories);
+            var count = 0;
+            foreach (var file in files)
+            {
+                try
+                {
+                    var info = new FileInfo(file);
+                    if (info.Exists && (info.CreationTimeUtc >= cutoff || info.LastWriteTimeUtc >= cutoff))
+                    {
+                        count++;
+                    }
+                }
+                catch { /* ignore individual file errors */ }
+            }
+            return count;
+        }
+        catch
+        {
+            return 0;
+        }
+    }
+
     private async Task<(int TotalUsers, int ActiveUsers, int ActiveSessions, int NewJoiningsThisMonth, int RelievedThisMonth)> GetUserStatsAsync(DateTime startOfMonth)
     {
         try
@@ -305,14 +410,14 @@ public class DashboardService : IDashboardService
             _logger.LogInformation("📊 [USER-STATS] Getting user statistics");
             
             // First, let's check what data actually exists
-            var totalUsersCount = await _dbContext.Users.CountAsync();
-            var activeUsersCount = await _dbContext.Users.CountAsync(u => u.IsActive);
-            var allUsers = await _dbContext.Users.Take(5).Select(u => new { u.Id, u.IsActive, u.CreatedAt, u.LastLoginAt }).ToListAsync();
+            var totalUsersCount = await _userRepository.CountAsync();
+            var activeUsersCount = await _userRepository.CountAsync(u => u.IsActive);
+            var allUsers = await _userRepository.GetQueryable().Take(5).Select(u => new { u.Id, u.IsActive, u.CreatedAt, u.LastLoginAt }).ToListAsync();
             
             _logger.LogInformation("🔍 [USER-STATS] Debug - Total users in DB: {Total}, Active users: {Active}", totalUsersCount, activeUsersCount);
             _logger.LogInformation("🔍 [USER-STATS] Debug - Sample users: {Users}", string.Join(", ", allUsers.Select(u => $"Id={u.Id}, Active={u.IsActive}, Created={u.CreatedAt:yyyy-MM-dd}, LastLogin={u.LastLoginAt}")));
             
-            var userStats = await _dbContext.Users
+            var userStats = await _userRepository.GetQueryable()
                 .GroupBy(u => 1)
                 .Select(g => new
                 {
@@ -350,9 +455,9 @@ public class DashboardService : IDashboardService
             _logger.LogInformation("📊 [LETTER-TYPE-STATS] Getting letter type statistics");
             
             // Debug: Check what data exists
-            var totalLetterTypes = await _dbContext.LetterTypeDefinitions.CountAsync();
-            var activeLetterTypes = await _dbContext.LetterTypeDefinitions.CountAsync(lt => lt.IsActive);
-            var sampleLetterTypes = await _dbContext.LetterTypeDefinitions.Take(3).Select(lt => new { lt.Id, lt.DisplayName, lt.IsActive }).ToListAsync();
+            var totalLetterTypes = await _letterTypeRepository.CountAsync();
+            var activeLetterTypes = await _letterTypeRepository.CountAsync(lt => lt.IsActive);
+            var sampleLetterTypes = await _letterTypeRepository.GetQueryable().Take(3).Select(lt => new { lt.Id, lt.DisplayName, lt.IsActive }).ToListAsync();
             
             _logger.LogInformation("🔍 [LETTER-TYPE-STATS] Debug - Total letter types: {Total}, Active: {Active}", totalLetterTypes, activeLetterTypes);
             _logger.LogInformation("🔍 [LETTER-TYPE-STATS] Debug - Sample letter types: {Types}", string.Join(", ", sampleLetterTypes.Select(lt => $"Id={lt.Id}, DisplayName={lt.DisplayName}, Active={lt.IsActive}")));
@@ -378,51 +483,34 @@ public class DashboardService : IDashboardService
         }
     }
 
-    private async Task<(int DocumentsThisMonth, int EmailJobsThisMonth, int PendingEmails, int ApprovedEmails)> GetDocumentEmailStatsAsync(DateTime startOfMonth)
+    private async Task<(int TotalDocuments, int TotalEmailJobs, int PendingEmails, int ApprovedEmails)> GetDocumentEmailStatisticsAsync()
     {
         try
         {
-            _logger.LogInformation("📊 [DOCUMENT-EMAIL-STATS] Getting document and email statistics");
-            
-            // Debug: Check what data exists
-            var totalDocuments = await _dbContext.GeneratedDocuments.CountAsync();
-            var totalEmailJobs = await _dbContext.EmailJobs.CountAsync();
-            var sampleDocuments = await _dbContext.GeneratedDocuments.Take(3).Select(gd => new { gd.Id, gd.GeneratedAt }).ToListAsync();
-            var sampleEmails = await _dbContext.EmailJobs.Take(3).Select(ej => new { ej.Id, ej.Status, ej.CreatedAt }).ToListAsync();
-            
-            _logger.LogInformation("🔍 [DOCUMENT-EMAIL-STATS] Debug - Total documents: {TotalDocs}, Total email jobs: {TotalEmails}", totalDocuments, totalEmailJobs);
-            _logger.LogInformation("🔍 [DOCUMENT-EMAIL-STATS] Debug - Sample documents: {Docs}", string.Join(", ", sampleDocuments.Select(d => $"Id={d.Id}, Generated={d.GeneratedAt:yyyy-MM-dd}")));
-            _logger.LogInformation("🔍 [DOCUMENT-EMAIL-STATS] Debug - Sample emails: {Emails}", string.Join(", ", sampleEmails.Select(e => $"Id={e.Id}, Status={e.Status}, Created={e.CreatedAt:yyyy-MM-dd}")));
-            _logger.LogInformation("🔍 [DOCUMENT-EMAIL-STATS] Debug - Start of month filter: {StartOfMonth}", startOfMonth.ToString("yyyy-MM-dd"));
-            
-            // Count all documents (not just this month) since GeneratedDocuments table is empty
-            var documentStats = await _dbContext.GeneratedDocuments.CountAsync();
-
-            // Count all email jobs and their statuses (not just this month)
-            // Since we don't know the exact status values, let's count all email jobs
-            var pendingEmails = totalEmailJobs; // All email jobs are considered pending for now
-            var approvedEmails = 0; // No approved emails yet
-            
-            var emailStats = new { 
-                EmailJobsThisMonth = totalEmailJobs, 
-                PendingEmails = pendingEmails, 
-                ApprovedEmails = approvedEmails 
-            };
-
-            if (emailStats == null)
+            var cacheKey = "document_email_stats";
+            var cached = await _cacheService.GetAsync<(int TotalDocuments, int TotalEmailJobs, int PendingEmails, int ApprovedEmails)?>(cacheKey);
+            if (cached != null)
             {
-                _logger.LogWarning("⚠️ [DOCUMENT-EMAIL-STATS] No email statistics found, returning document count only");
-                return (documentStats, 0, 0, 0);
+                _logger.LogInformation("📊 [DOCUMENT-EMAIL-STATS] Retrieved from cache");
+                return cached.Value;
             }
 
-            _logger.LogInformation("✅ [DOCUMENT-EMAIL-STATS] Retrieved document and email statistics: Documents={Documents}, Emails={Emails}, Pending={Pending}, Approved={Approved}", 
-                documentStats, emailStats.EmailJobsThisMonth, emailStats.PendingEmails, emailStats.ApprovedEmails);
-
-            return (documentStats, emailStats.EmailJobsThisMonth, emailStats.PendingEmails, emailStats.ApprovedEmails);
+            var totalDocuments = await _generatedDocumentRepository.CountAsync();
+            var totalEmailJobs = await _emailJobRepository.CountAsync();
+            var pendingEmails = await _emailJobRepository.CountAsync(ej => ej.Status == "pending" || ej.Status == "sent");
+            var approvedEmails = await _emailJobRepository.CountAsync(ej => ej.Status == "delivered" || ej.Status == "opened");
+            
+            var result = (totalDocuments, totalEmailJobs, pendingEmails, approvedEmails);
+            
+            // Cache for 5 minutes
+            await _cacheService.SetAsync(cacheKey, result, TimeSpan.FromMinutes(5));
+            _logger.LogInformation("� [DOCUMENT-EMAIL-STATS] Cached new stats for 5 minutes");
+            
+            return result;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "❌ [DOCUMENT-EMAIL-STATS] Error getting document and email statistics");
+            _logger.LogError(ex, "Error getting document and email statistics");
             return (0, 0, 0, 0);
         }
     }
@@ -433,7 +521,7 @@ public class DashboardService : IDashboardService
         {
             // For a real implementation, you would track system start time
             // For now, we'll calculate based on the oldest user creation date as a proxy
-            var oldestUser = await _dbContext.Users
+            var oldestUser = await _userRepository.GetQueryable()
                 .OrderBy(u => u.CreatedAt)
                 .FirstOrDefaultAsync();
 
@@ -461,56 +549,61 @@ public class DashboardService : IDashboardService
         }
     }
 
-    private async Task<(int TotalUsers, int ActiveUsers, int ActiveSessions, int NewJoiningsThisMonth, int RelievedThisMonth)> GetUserStatisticsAsync(DateTime startOfMonth)
+    private async Task<(int TotalUsers, int ActiveUsers, int ActiveSessions, int NewJoiningsThisMonth, int RelievedThisMonth)> GetUserStatisticsAsync(DateTime startOfMonth, string dataScope)
     {
         try
         {
-            var totalUsers = await _dbContext.Users.CountAsync();
-            var activeUsers = await _dbContext.Users.CountAsync(u => u.IsActive);
-            var activeSessions = await _dbContext.Users.CountAsync(u => u.LastLoginAt.HasValue && u.LastLoginAt >= DateTime.UtcNow.AddHours(-24));
-            var newJoiningsThisMonth = await _dbContext.Users.CountAsync(u => u.CreatedAt >= startOfMonth);
-            var relievedThisMonth = await _dbContext.Users.CountAsync(u => !u.IsActive && u.UpdatedAt >= startOfMonth);
+            _logger.LogDebug("📊 [USER-STATS] Getting user statistics for scope: {DataScope}", dataScope);
+            
+            // Filter users based on data scope
+            var userFilter = dataScope switch
+            {
+                "ER" => (Expression<Func<DocHub.Core.Entities.User, bool>>)(u => u.Department == "ER" || string.IsNullOrEmpty(u.Department)),
+                "Billing" => (Expression<Func<DocHub.Core.Entities.User, bool>>)(u => u.Department == "Billing"),
+                _ => (Expression<Func<DocHub.Core.Entities.User, bool>>)(u => true) // All users
+            };
+
+            // Build a single query with the scope filter to ensure server-side evaluation
+            var scopedUsers = _userRepository.GetQueryable().Where(userFilter);
+
+            var totalUsers = await scopedUsers.CountAsync();
+            var activeUsers = await scopedUsers.CountAsync(u => u.IsActive);
+            // NOTE: Until session tracking is fully wired, approximate active sessions by recent logins
+            var activeSessions = await scopedUsers.CountAsync(u => u.LastLoginAt.HasValue && u.LastLoginAt >= DateTime.UtcNow.AddHours(-24));
+            var newJoiningsThisMonth = await scopedUsers.CountAsync(u => u.CreatedAt >= startOfMonth);
+            var relievedThisMonth = await scopedUsers.CountAsync(u => !u.IsActive && u.UpdatedAt >= startOfMonth);
+            
+            _logger.LogDebug("📊 [USER-STATS] Scope {DataScope}: Total={Total}, Active={Active}, Sessions={Sessions}, New={New}, Relieved={Relieved}", 
+                dataScope, totalUsers, activeUsers, activeSessions, newJoiningsThisMonth, relievedThisMonth);
             
             return (totalUsers, activeUsers, activeSessions, newJoiningsThisMonth, relievedThisMonth);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting user statistics");
+            _logger.LogError(ex, "Error getting user statistics for scope {DataScope}", dataScope);
             return (0, 0, 0, 0, 0);
         }
     }
 
-    private async Task<(int TotalLetterTypes, int ActiveLetterTypes)> GetLetterTypeStatisticsAsync()
+    private async Task<(int TotalLetterTypes, int ActiveLetterTypes)> GetLetterTypeStatisticsAsync(string dataScope)
     {
         try
         {
-            var totalLetterTypes = await _dbContext.LetterTypeDefinitions.CountAsync();
-            var activeLetterTypes = await _dbContext.LetterTypeDefinitions.CountAsync(lt => lt.IsActive);
+            _logger.LogDebug("📊 [LETTER-TYPE-STATS] Getting letter type statistics for scope: {DataScope}", dataScope);
+            
+            // For now, letter types are shared across departments, but we can filter by department in the future
+            var totalLetterTypes = await _letterTypeRepository.CountAsync();
+            var activeLetterTypes = await _letterTypeRepository.CountAsync(lt => lt.IsActive);
+            
+            _logger.LogDebug("📊 [LETTER-TYPE-STATS] Scope {DataScope}: Total={Total}, Active={Active}", 
+                dataScope, totalLetterTypes, activeLetterTypes);
             
             return (totalLetterTypes, activeLetterTypes);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting letter type statistics");
+            _logger.LogError(ex, "Error getting letter type statistics for scope {DataScope}", dataScope);
             return (0, 0);
-        }
-    }
-
-    private async Task<(int TotalDocuments, int TotalEmailJobs, int PendingEmails, int ApprovedEmails)> GetDocumentEmailStatisticsAsync()
-    {
-        try
-        {
-            var totalDocuments = await _dbContext.GeneratedDocuments.CountAsync();
-            var totalEmailJobs = await _dbContext.EmailJobs.CountAsync();
-            var pendingEmails = await _dbContext.EmailJobs.CountAsync(ej => ej.Status == "pending" || ej.Status == "sent");
-            var approvedEmails = await _dbContext.EmailJobs.CountAsync(ej => ej.Status == "delivered" || ej.Status == "opened");
-            
-            return (totalDocuments, totalEmailJobs, pendingEmails, approvedEmails);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting document and email statistics");
-            return (0, 0, 0, 0);
         }
     }
 }

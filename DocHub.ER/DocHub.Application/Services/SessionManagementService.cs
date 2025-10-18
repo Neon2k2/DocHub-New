@@ -1,4 +1,5 @@
 using DocHub.Core.Interfaces;
+using DocHub.Core.Interfaces.Repositories;
 using DocHub.Core.Entities;
 using DocHub.Shared.DTOs.Common;
 using DocHub.Shared.DTOs.Users;
@@ -11,13 +12,17 @@ namespace DocHub.Application.Services;
 
 public class SessionManagementService : ISessionManagementService
 {
-    private readonly IDbContext _dbContext;
+    private readonly IUserSessionRepository _userSessionRepository;
+    private readonly IAuditLogRepository _auditLogRepository;
     private readonly ILogger<SessionManagementService> _logger;
+    private readonly ICacheService _cacheService;
 
-    public SessionManagementService(IDbContext dbContext, ILogger<SessionManagementService> logger)
+    public SessionManagementService(IUserSessionRepository userSessionRepository, IAuditLogRepository auditLogRepository, ILogger<SessionManagementService> logger, ICacheService cacheService)
     {
-        _dbContext = dbContext;
+        _userSessionRepository = userSessionRepository;
+        _auditLogRepository = auditLogRepository;
         _logger = logger;
+        _cacheService = cacheService;
     }
 
     public async Task<UserSessionDto> CreateSessionAsync(Guid userId, string sessionToken, string refreshToken, string ipAddress, string userAgent, string? deviceName = null)
@@ -44,8 +49,7 @@ public class SessionManagementService : ISessionManagementService
                 IsActive = true
             };
 
-            await _dbContext.UserSessions.AddAsync(session);
-            await _dbContext.SaveChangesAsync();
+            await _userSessionRepository.AddAsync(session);
 
             return MapToUserSessionDto(session);
         }
@@ -60,7 +64,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var session = await _dbContext.UserSessions.FindAsync(sessionId);
+            var session = await _userSessionRepository.GetByIdAsync(sessionId);
             if (session == null || !session.IsActive || session.ExpiresAt <= DateTime.UtcNow || session.LoggedOutAt != null)
             {
                 return false;
@@ -70,7 +74,7 @@ public class SessionManagementService : ISessionManagementService
             session.IpAddress = ipAddress;
             session.UserAgent = userAgent;
 
-            await _dbContext.SaveChangesAsync();
+            await _userSessionRepository.UpdateAsync(session);
             return true;
         }
         catch (Exception ex)
@@ -84,7 +88,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var session = await _dbContext.UserSessions.FindAsync(sessionId);
+            var session = await _userSessionRepository.GetByIdAsync(sessionId);
             if (session == null)
             {
                 return false;
@@ -93,7 +97,7 @@ public class SessionManagementService : ISessionManagementService
             session.IsActive = false;
             session.LoggedOutAt = DateTime.UtcNow;
 
-            await _dbContext.SaveChangesAsync();
+            await _userSessionRepository.UpdateAsync(session);
 
             // Log activity
             await LogSessionActivityAsync(session.UserId, "SESSION_TERMINATED", $"Session terminated by {currentUserId}. Reason: {reason}", session.IpAddress, session.UserAgent);
@@ -111,31 +115,29 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Where(s => s.UserId == userId && s.IsActive)
-                .ToListAsync();
+            var sessions = await _userSessionRepository.GetByUserIdAsync(userId);
+            var activeSessions = sessions.Where(s => s.IsActive).ToList();
 
             if (excludeCurrentSession)
             {
                 // Find current session by checking recent activity
-                var currentSession = sessions
+                var currentSession = activeSessions
                     .Where(s => s.LastActivityAt > DateTime.UtcNow.AddMinutes(-5))
                     .OrderByDescending(s => s.LastActivityAt)
                     .FirstOrDefault();
 
                 if (currentSession != null)
                 {
-                    sessions.Remove(currentSession);
+                    activeSessions.Remove(currentSession);
                 }
             }
 
-            foreach (var session in sessions)
+            foreach (var session in activeSessions)
             {
                 session.IsActive = false;
                 session.LoggedOutAt = DateTime.UtcNow;
+                await _userSessionRepository.UpdateAsync(session);
             }
-
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogSessionActivityAsync(userId, "ALL_SESSIONS_TERMINATED", $"All sessions terminated by {currentUserId}. Reason: {reason}", "", "");
@@ -153,19 +155,17 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var expiredSessions = await _dbContext.UserSessions
-                .Where(s => s.IsActive && s.ExpiresAt < DateTime.UtcNow)
-                .ToListAsync();
+            var expiredSessions = await _userSessionRepository.GetExpiredSessionsAsync();
 
             foreach (var session in expiredSessions)
             {
                 session.IsActive = false;
                 session.LoggedOutAt = DateTime.UtcNow;
+                await _userSessionRepository.UpdateAsync(session);
             }
 
-            await _dbContext.SaveChangesAsync();
-
-            _logger.LogInformation("Terminated {Count} expired sessions", expiredSessions.Count);
+            var count = expiredSessions.Count();
+            _logger.LogInformation("Terminated {Count} expired sessions", count);
             return true;
         }
         catch (Exception ex)
@@ -179,9 +179,9 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var query = _dbContext.UserSessions
-                .Include(s => s.User)
-                .AsQueryable();
+            // Use repository method instead of direct DbContext
+            var allSessions = await _userSessionRepository.GetIncludingAsync();
+            var query = allSessions.AsQueryable();
 
             // Apply filters
             if (request.UserId.HasValue)
@@ -214,12 +214,12 @@ public class SessionManagementService : ISessionManagementService
                 _ => request.SortDirection == "asc" ? query.OrderBy(s => s.LastActivityAt) : query.OrderByDescending(s => s.LastActivityAt)
             };
 
-            var totalCount = await query.CountAsync();
-            var sessions = await query
+            var totalCount = query.Count();
+            var sessions = query
                 .Skip((request.Page - 1) * request.PageSize)
                 .Take(request.PageSize)
                 .Select(s => MapToUserSessionDto(s))
-                .ToListAsync();
+                .ToList();
 
             return new PaginatedResponse<UserSessionDto>
             {
@@ -241,9 +241,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var session = await _dbContext.UserSessions
-                .Include(s => s.User)
-                .FirstOrDefaultAsync(s => s.Id == sessionId);
+            var session = await _userSessionRepository.GetFirstIncludingAsync(s => s.Id == sessionId, s => s.User);
 
             return session != null ? MapToUserSessionDto(session) : null;
         }
@@ -258,21 +256,19 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var query = _dbContext.UserSessions
-                .Include(s => s.User)
-                .Where(s => s.UserId == userId);
+            var sessions = await _userSessionRepository.GetIncludingAsync(s => s.UserId == userId, s => s.User);
 
             if (activeOnly)
             {
-                query = query.Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null);
+                sessions = sessions.Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null);
             }
 
-            var sessions = await query
+            var orderedSessions = sessions
                 .OrderByDescending(s => s.LastActivityAt)
-                .Select(s => MapToUserSessionDto(s))
-                .ToListAsync();
+                .Select(MapToUserSessionDto)
+                .ToList();
 
-            return sessions;
+            return orderedSessions;
         }
         catch (Exception ex)
         {
@@ -285,11 +281,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Include(s => s.User)
-                .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
-                .OrderByDescending(s => s.LastActivityAt)
-                .ToListAsync();
+            var sessions = await _userSessionRepository.GetActiveSessionsAsync();
 
             return sessions.Select(MapToUserSessionDto).ToList();
         }
@@ -304,11 +296,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Include(s => s.User)
-                .Where(s => s.ExpiresAt <= DateTime.UtcNow || s.LoggedOutAt != null)
-                .OrderByDescending(s => s.LastActivityAt)
-                .ToListAsync();
+            var sessions = await _userSessionRepository.GetExpiredSessionsAsync();
 
             return sessions.Select(MapToUserSessionDto).ToList();
         }
@@ -321,116 +309,116 @@ public class SessionManagementService : ISessionManagementService
 
     public async Task<SessionStatsDto> GetSessionStatsAsync()
     {
+        const string cacheKey = "session_stats";
         try
         {
+            var cachedStats = await _cacheService.GetAsync<SessionStatsDto>(cacheKey);
+            if (cachedStats != null)
+            {
+                _logger.LogDebug("📊 [SESSION-STATS] Retrieved from cache");
+                return cachedStats;
+            }
+
             var now = DateTime.UtcNow;
             var today = now.Date;
             var weekStart = today.AddDays(-(int)today.DayOfWeek);
             var monthStart = new DateTime(today.Year, today.Month, 1);
 
-            var totalSessions = await _dbContext.UserSessions.CountAsync();
-            var activeSessions = await _dbContext.UserSessions.CountAsync(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null);
-            var expiredSessions = await _dbContext.UserSessions.CountAsync(s => s.ExpiresAt <= DateTime.UtcNow || s.LoggedOutAt != null);
+            var totalSessions = await _userSessionRepository.CountAsync();
+            var activeSessions = await _userSessionRepository.GetActiveSessionCountAsync();
+            var expiredSessions = await _userSessionRepository.CountAsync(s => s.ExpiresAt <= now || s.LoggedOutAt != null);
 
-            // Today's sessions
-            var totalSessionsToday = await _dbContext.UserSessions.CountAsync(s => s.CreatedAt >= today);
-            var uniqueUsersToday = await _dbContext.UserSessions
-                .Where(s => s.CreatedAt >= today)
-                .Select(s => s.UserId)
-                .Distinct()
-                .CountAsync();
+            // Time-based stats
+            var todaySessions = await _userSessionRepository.GetSessionsCountByDateRangeAsync(today, today.AddDays(1));
+            var weekSessions = await _userSessionRepository.GetSessionsCountByDateRangeAsync(weekStart, weekStart.AddDays(7));
+            var monthSessions = await _userSessionRepository.GetSessionsCountByDateRangeAsync(monthStart, monthStart.AddMonths(1));
 
-            // This week's sessions
-            var totalSessionsThisWeek = await _dbContext.UserSessions.CountAsync(s => s.CreatedAt >= weekStart);
-            var uniqueUsersThisWeek = await _dbContext.UserSessions
-                .Where(s => s.CreatedAt >= weekStart)
-                .Select(s => s.UserId)
-                .Distinct()
-                .CountAsync();
+            // Unique users
+            var todayUsers = await _userSessionRepository.GetUniqueUsersCountByDateRangeAsync(today, today.AddDays(1));
+            var weekUsers = await _userSessionRepository.GetUniqueUsersCountByDateRangeAsync(weekStart, weekStart.AddDays(7));
+            var monthUsers = await _userSessionRepository.GetUniqueUsersCountByDateRangeAsync(monthStart, monthStart.AddMonths(1));
 
-            // This month's sessions
-            var totalSessionsThisMonth = await _dbContext.UserSessions.CountAsync(s => s.CreatedAt >= monthStart);
-            var uniqueUsersThisMonth = await _dbContext.UserSessions
-                .Where(s => s.CreatedAt >= monthStart)
-                .Select(s => s.UserId)
-                .Distinct()
-                .CountAsync();
-
-            var sessionsByDeviceType = await _dbContext.UserSessions
-                .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
-                .GroupBy(s => s.DeviceType ?? "Unknown")
-                .ToDictionaryAsync(g => g.Key, g => g.Count());
-
-            var sessionsByBrowser = await _dbContext.UserSessions
-                .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
-                .GroupBy(s => s.BrowserName ?? "Unknown")
-                .ToDictionaryAsync(g => g.Key, g => g.Count());
-
-            var sessionsByOS = await _dbContext.UserSessions
-                .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
-                .GroupBy(s => s.OperatingSystem ?? "Unknown")
-                .ToDictionaryAsync(g => g.Key, g => g.Count());
-
-            // Sessions by department
-            var sessionsByDepartment = await _dbContext.UserSessions
-                .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
-                .Include(s => s.User)
-                .GroupBy(s => s.User.Department ?? "Unknown")
-                .ToDictionaryAsync(g => g.Key, g => g.Count());
-
-            // Sessions by hour (for today)
-            var sessionsByHour = await _dbContext.UserSessions
-                .Where(s => s.CreatedAt >= today)
-                .GroupBy(s => s.CreatedAt.Hour)
-                .ToDictionaryAsync(g => g.Key.ToString(), g => g.Count());
-
-            // Get active sessions and calculate durations in memory
-            var activeSessionsForStats = await _dbContext.UserSessions
-                .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
-                .Select(s => new { s.LastActivityAt, s.CreatedAt })
-                .ToListAsync();
-
+            // Distribution data
+            var deviceTypes = await _userSessionRepository.GetSessionsByDeviceTypeAsync();
+            var browsers = await _userSessionRepository.GetSessionsByBrowserAsync();
+            var operatingSystems = await _userSessionRepository.GetSessionsByOperatingSystemAsync();
+            var departments = await _userSessionRepository.GetSessionsByDepartmentAsync();
+            var hourlyDistribution = await _userSessionRepository.GetSessionsByHourAsync(today);
+            
+            // Duration calculations
+            var activeSessionsForStats = await _userSessionRepository.GetActiveSessionsForStatsAsync();
             var durations = activeSessionsForStats
-                .Select(s => s.LastActivityAt - s.CreatedAt)
+                .Select(tuple => tuple.Item1 - tuple.Item2)
                 .ToList();
 
             var averageDuration = durations.Any() ? TimeSpan.FromSeconds(durations.Average(d => d.TotalSeconds)) : TimeSpan.Zero;
             var longestSession = durations.Any() ? durations.Max() : TimeSpan.Zero;
 
-            return new SessionStatsDto
+            var stats = new SessionStatsDto
             {
                 TotalSessions = totalSessions,
                 TotalActiveSessions = activeSessions,
                 ActiveSessions = activeSessions,
                 ExpiredSessions = expiredSessions,
-                TotalSessionsToday = totalSessionsToday,
-                TotalSessionsThisWeek = totalSessionsThisWeek,
-                TotalSessionsThisMonth = totalSessionsThisMonth,
-                UniqueUsersToday = uniqueUsersToday,
-                UniqueUsersThisWeek = uniqueUsersThisWeek,
-                UniqueUsersThisMonth = uniqueUsersThisMonth,
-                SessionsByDeviceType = sessionsByDeviceType,
-                SessionsByBrowser = sessionsByBrowser,
-                SessionsByOperatingSystem = sessionsByOS,
-                SessionsByDepartment = sessionsByDepartment,
-                SessionsByHour = sessionsByHour,
+                TotalSessionsToday = todaySessions,
+                TotalSessionsThisWeek = weekSessions,
+                TotalSessionsThisMonth = monthSessions,
+                UniqueUsersToday = todayUsers,
+                UniqueUsersThisWeek = weekUsers,
+                UniqueUsersThisMonth = monthUsers,
+                SessionsByDeviceType = deviceTypes,
+                SessionsByBrowser = browsers,
+                SessionsByOperatingSystem = operatingSystems,
+                SessionsByDepartment = departments,
+                SessionsByHour = hourlyDistribution,
                 AverageSessionDuration = FormatDuration(averageDuration),
                 LongestActiveSession = FormatDuration(longestSession)
             };
+
+            // Cache for 2 minutes since session stats are frequently updated
+            await _cacheService.SetAsync(cacheKey, stats, TimeSpan.FromMinutes(2));
+            _logger.LogInformation("📊 [SESSION-STATS] Cached new stats for 2 minutes");
+
+            return stats;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting session stats");
-            throw;
+            _logger.LogError(ex, "Error getting session stats: {Message}", ex.Message);
+            
+            // Return a fallback stats object with minimal information
+            var fallbackStats = new SessionStatsDto
+            {
+                TotalSessions = await _userSessionRepository.CountAsync(),
+                TotalActiveSessions = await _userSessionRepository.GetActiveSessionCountAsync(),
+                ActiveSessions = await _userSessionRepository.GetActiveSessionCountAsync(),
+                ExpiredSessions = 0,
+                TotalSessionsToday = 0,
+                TotalSessionsThisWeek = 0,
+                TotalSessionsThisMonth = 0,
+                UniqueUsersToday = 0,
+                UniqueUsersThisWeek = 0,
+                UniqueUsersThisMonth = 0,
+                SessionsByDeviceType = new Dictionary<string, int>(),
+                SessionsByBrowser = new Dictionary<string, int>(),
+                SessionsByOperatingSystem = new Dictionary<string, int>(),
+                SessionsByDepartment = new Dictionary<string, int>(),
+                SessionsByHour = new Dictionary<string, int>(),
+                AverageSessionDuration = "0m",
+                LongestActiveSession = "0m"
+            };
+
+            // Cache the fallback stats for a shorter duration
+            await _cacheService.SetAsync(cacheKey, fallbackStats, TimeSpan.FromSeconds(30));
+            _logger.LogWarning("⚠️ [SESSION-STATS] Using fallback stats due to error");
+            return fallbackStats;
         }
     }
 
-    public async Task<int> GetActiveSessionCountAsync()
+    public async Task<int> GetActiveSessionCount()
     {
         try
         {
-            return await _dbContext.UserSessions
-                .CountAsync(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null);
+            return await _userSessionRepository.GetActiveSessionCountAsync();
         }
         catch (Exception ex)
         {
@@ -439,12 +427,11 @@ public class SessionManagementService : ISessionManagementService
         }
     }
 
-    public async Task<int> GetUserActiveSessionCountAsync(Guid userId)
+    public async Task<int> GetUserActiveSessionCount(Guid userId)
     {
         try
         {
-            return await _dbContext.UserSessions
-                .CountAsync(s => s.UserId == userId && s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null);
+            return await _userSessionRepository.GetActiveSessionCountByUserIdAsync(userId);
         }
         catch (Exception ex)
         {
@@ -457,10 +444,11 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
+            var allSessions = await _userSessionRepository.GetIncludingAsync();
+            var sessions = allSessions
                 .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
                 .Select(s => new { s.LastActivityAt, s.CreatedAt })
-                .ToListAsync();
+                .ToList();
 
             var durations = sessions.Select(s => s.LastActivityAt - s.CreatedAt).ToList();
             return durations.Any() ? TimeSpan.FromSeconds(durations.Average(d => d.TotalSeconds)) : TimeSpan.Zero;
@@ -476,12 +464,13 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
+            var sessions = await _userSessionRepository.GetIncludingAsync();
+            var sessionData = sessions
                 .Where(s => s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
                 .Select(s => new { s.LastActivityAt, s.CreatedAt })
-                .ToListAsync();
+                .ToList();
 
-            var durations = sessions.Select(s => s.LastActivityAt - s.CreatedAt).ToList();
+            var durations = sessionData.Select(s => s.LastActivityAt - s.CreatedAt).ToList();
             return durations.Any() ? durations.Max() : TimeSpan.Zero;
         }
         catch (Exception ex)
@@ -495,7 +484,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var session = await _dbContext.UserSessions.FindAsync(sessionId);
+            var session = await _userSessionRepository.GetByIdAsync(sessionId);
             return session != null && session.IsActive && session.ExpiresAt > DateTime.UtcNow && session.LoggedOutAt == null;
         }
         catch (Exception ex)
@@ -509,7 +498,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var session = await _dbContext.UserSessions.FindAsync(sessionId);
+            var session = await _userSessionRepository.GetByIdAsync(sessionId);
             return session != null && session.IsActive;
         }
         catch (Exception ex)
@@ -523,8 +512,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var session = await _dbContext.UserSessions
-                .FirstOrDefaultAsync(s => s.SessionToken == sessionToken);
+            var session = await _userSessionRepository.GetBySessionIdAsync(sessionToken);
             
             return session != null && session.IsActive && session.ExpiresAt > DateTime.UtcNow && session.LoggedOutAt == null;
         }
@@ -539,9 +527,7 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var session = await _dbContext.UserSessions
-                .Include(s => s.User)
-                .FirstOrDefaultAsync(s => s.SessionToken == sessionToken);
+            var session = await _userSessionRepository.GetBySessionIdAsync(sessionToken);
 
             return session != null ? MapToUserSessionDto(session) : null;
         }
@@ -552,169 +538,31 @@ public class SessionManagementService : ISessionManagementService
         }
     }
 
-    public async Task<RefreshTokenDto> CreateRefreshTokenAsync(Guid userId, string token, DateTime expiresAt)
-    {
-        try
-        {
-            var refreshToken = new RefreshToken
-            {
-                UserId = userId,
-                Token = token,
-                CreatedAt = DateTime.UtcNow,
-                ExpiresAt = expiresAt
-            };
 
-            await _dbContext.RefreshTokens.AddAsync(refreshToken);
-            await _dbContext.SaveChangesAsync();
 
-            return MapToRefreshTokenDto(refreshToken);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error creating refresh token for user: {UserId}", userId);
-            throw;
-        }
-    }
 
-    public async Task<bool> RevokeRefreshTokenAsync(Guid tokenId, string reason, string currentUserId)
-    {
-        try
-        {
-            var token = await _dbContext.RefreshTokens.FindAsync(tokenId);
-            if (token == null)
-            {
-                return false;
-            }
 
-            token.RevokedAt = DateTime.UtcNow;
-            token.RevokedByIp = ""; // TODO: Get IP from context
 
-            await _dbContext.SaveChangesAsync();
-
-            // Log activity
-            await LogSessionActivityAsync(token.UserId, "REFRESH_TOKEN_REVOKED", $"Refresh token revoked by {currentUserId}. Reason: {reason}", "", "");
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error revoking refresh token: {TokenId}", tokenId);
-            throw;
-        }
-    }
-
-    public async Task<bool> RevokeAllUserRefreshTokensAsync(Guid userId, string reason, string currentUserId)
-    {
-        try
-        {
-            var tokens = await _dbContext.RefreshTokens
-                .Where(t => t.UserId == userId && t.IsActive)
-                .ToListAsync();
-
-            foreach (var token in tokens)
-            {
-                token.RevokedAt = DateTime.UtcNow;
-                token.RevokedByIp = ""; // TODO: Get IP from context
-            }
-
-            await _dbContext.SaveChangesAsync();
-
-            // Log activity
-            await LogSessionActivityAsync(userId, "ALL_REFRESH_TOKENS_REVOKED", $"All refresh tokens revoked by {currentUserId}. Reason: {reason}", "", "");
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error revoking all user refresh tokens: {UserId}", userId);
-            throw;
-        }
-    }
-
-    public async Task<bool> RevokeExpiredRefreshTokensAsync()
-    {
-        try
-        {
-            var expiredTokens = await _dbContext.RefreshTokens
-                .Where(t => t.ExpiresAt <= DateTime.UtcNow)
-                .ToListAsync();
-
-            foreach (var token in expiredTokens)
-            {
-                token.RevokedAt = DateTime.UtcNow;
-            }
-
-            await _dbContext.SaveChangesAsync();
-
-            _logger.LogInformation("Revoked {Count} expired refresh tokens", expiredTokens.Count);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error revoking expired refresh tokens");
-            throw;
-        }
-    }
-
-    public async Task<RefreshTokenDto?> GetRefreshTokenAsync(string token)
-    {
-        try
-        {
-            var refreshToken = await _dbContext.RefreshTokens
-                .FirstOrDefaultAsync(t => t.Token == token);
-
-            return refreshToken != null ? MapToRefreshTokenDto(refreshToken) : null;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting refresh token");
-            throw;
-        }
-    }
-
-    public async Task<List<RefreshTokenDto>> GetUserRefreshTokensAsync(Guid userId, bool activeOnly = true)
-    {
-        try
-        {
-            var query = _dbContext.RefreshTokens
-                .Where(t => t.UserId == userId);
-
-            if (activeOnly)
-            {
-                query = query.Where(t => t.IsActive);
-            }
-
-            var tokens = await query
-                .OrderByDescending(t => t.CreatedAt)
-                .Select(t => MapToRefreshTokenDto(t))
-                .ToListAsync();
-
-            return tokens;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting user refresh tokens: {UserId}", userId);
-            throw;
-        }
-    }
 
     public async Task<bool> IsSuspiciousActivityAsync(string ipAddress, Guid userId)
     {
         try
         {
             // Check for multiple failed login attempts from same IP
-            var recentFailedAttempts = await _dbContext.AuditLogs
+            var auditLogs = await _auditLogRepository.GetAllAsync();
+            var recentFailedAttempts = auditLogs
                 .Where(a => a.IpAddress == ipAddress && 
                            a.Action == "LOGIN_FAILED" && 
                            a.CreatedAt > DateTime.UtcNow.AddHours(1))
-                .CountAsync();
+                .Count();
 
             // Check for multiple sessions from different locations
-            var recentSessions = await _dbContext.UserSessions
+            var sessions = await _userSessionRepository.GetIncludingAsync();
+            var recentSessions = sessions
                 .Where(s => s.UserId == userId && 
                            s.CreatedAt > DateTime.UtcNow.AddHours(24) &&
                            s.IpAddress != ipAddress)
-                .CountAsync();
+                .Count();
 
             return recentFailedAttempts > 5 || recentSessions > 3;
         }
@@ -729,9 +577,8 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Where(s => s.IpAddress == ipAddress && s.IsActive)
-                .ToListAsync();
+            var sessions = await _userSessionRepository.GetSessionsByIpAddressAsync(ipAddress);
+            var activeSessions = sessions.Where(s => s.IsActive).ToList();
 
             foreach (var session in sessions)
             {
@@ -739,9 +586,10 @@ public class SessionManagementService : ISessionManagementService
                 session.LoggedOutAt = DateTime.UtcNow;
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
-            _logger.LogWarning("Blocked {Count} suspicious sessions from IP: {IpAddress}", sessions.Count, ipAddress);
+            var sessionCount = sessions.Count();
+            _logger.LogWarning("Blocked {Count} suspicious sessions from IP: {IpAddress}", sessionCount, ipAddress);
             return true;
         }
         catch (Exception ex)
@@ -755,12 +603,12 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Include(s => s.User)
+            var allSessions = await _userSessionRepository.GetIncludingAsync();
+            var sessions = allSessions
                 .Where(s => s.IpAddress == ipAddress)
                 .OrderByDescending(s => s.CreatedAt)
                 .Select(s => MapToUserSessionDto(s))
-                .ToListAsync();
+                .ToList();
 
             return sessions;
         }
@@ -775,14 +623,13 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Include(s => s.User)
-                .Where(s => s.DeviceType == deviceType)
-                .OrderByDescending(s => s.CreatedAt)
-                .Select(s => MapToUserSessionDto(s))
-                .ToListAsync();
+            var sessions = await _userSessionRepository.GetIncludingAsync(
+                s => s.DeviceType == deviceType,
+                s => s.User
+            );
+            var orderedSessions = sessions.OrderByDescending(s => s.CreatedAt).Select(MapToUserSessionDto).ToList();
 
-            return sessions;
+            return orderedSessions;
         }
         catch (Exception ex)
         {
@@ -791,40 +638,13 @@ public class SessionManagementService : ISessionManagementService
         }
     }
 
-    public async Task<bool> CleanupExpiredSessionsAsync()
-    {
-        try
-        {
-            var expiredSessions = await _dbContext.UserSessions
-                .Where(s => s.ExpiresAt <= DateTime.UtcNow || s.LoggedOutAt != null)
-                .ToListAsync();
-
-            foreach (var session in expiredSessions)
-            {
-                session.IsActive = false;
-                session.LoggedOutAt = DateTime.UtcNow;
-            }
-
-            await _dbContext.SaveChangesAsync();
-
-            _logger.LogInformation("Cleaned up {Count} expired sessions", expiredSessions.Count);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error cleaning up expired sessions");
-            throw;
-        }
-    }
 
     public async Task<bool> CleanupOldSessionsAsync(int daysOld = 30)
     {
         try
         {
             var cutoffDate = DateTime.UtcNow.AddDays(-daysOld);
-            var oldSessions = await _dbContext.UserSessions
-                .Where(s => s.CreatedAt < cutoffDate)
-                .ToListAsync();
+            var oldSessions = await _userSessionRepository.FindAsync(s => s.CreatedAt < cutoffDate);
 
             foreach (var session in oldSessions)
             {
@@ -832,9 +652,10 @@ public class SessionManagementService : ISessionManagementService
                 session.LoggedOutAt = DateTime.UtcNow;
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
-            _logger.LogInformation("Cleaned up {Count} old sessions", oldSessions.Count);
+            var oldCount = oldSessions.Count();
+            _logger.LogInformation("Cleaned up {Count} old sessions", oldCount);
             return true;
         }
         catch (Exception ex)
@@ -849,9 +670,7 @@ public class SessionManagementService : ISessionManagementService
         try
         {
             var cutoffTime = DateTime.UtcNow.AddHours(-hoursInactive);
-            var inactiveSessions = await _dbContext.UserSessions
-                .Where(s => s.IsActive && s.LastActivityAt < cutoffTime)
-                .ToListAsync();
+            var inactiveSessions = await _userSessionRepository.FindAsync(s => s.IsActive && s.LastActivityAt < cutoffTime);
 
             foreach (var session in inactiveSessions)
             {
@@ -859,9 +678,10 @@ public class SessionManagementService : ISessionManagementService
                 session.LoggedOutAt = DateTime.UtcNow;
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
-            _logger.LogInformation("Cleaned up {Count} inactive sessions", inactiveSessions.Count);
+            var inactiveCount = inactiveSessions.Count();
+            _logger.LogInformation("Cleaned up {Count} inactive sessions", inactiveCount);
             return true;
         }
         catch (Exception ex)
@@ -875,11 +695,11 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Include(s => s.User)
+            var allSessions = await _userSessionRepository.GetIncludingAsync();
+            var sessions = allSessions
                 .Where(s => s.UserId == userId && s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
                 .OrderByDescending(s => s.LastActivityAt)
-                .ToListAsync();
+                .ToList();
 
             return sessions.Select(MapToUserSessionDto).ToList();
         }
@@ -894,10 +714,11 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var activeSessions = await _dbContext.UserSessions
+            var allSessions = await _userSessionRepository.GetIncludingAsync();
+            var activeSessions = allSessions
                 .Where(s => s.UserId == userId && s.IsActive && s.ExpiresAt > DateTime.UtcNow && s.LoggedOutAt == null)
                 .OrderBy(s => s.LastActivityAt)
-                .ToListAsync();
+                .ToList();
 
             if (activeSessions.Count <= maxSessions)
             {
@@ -912,7 +733,7 @@ public class SessionManagementService : ISessionManagementService
                 session.LoggedOutAt = DateTime.UtcNow;
             }
 
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Enforced session limit for user {UserId}, terminated {Count} sessions", userId, sessionsToTerminate.Count());
             return true;
@@ -928,12 +749,12 @@ public class SessionManagementService : ISessionManagementService
     {
         try
         {
-            var sessions = await _dbContext.UserSessions
-                .Include(s => s.User)
+            var allSessions = await _userSessionRepository.GetIncludingAsync();
+            var sessions = allSessions
                 .Where(s => s.CreatedAt >= startTime && s.CreatedAt <= endTime)
                 .OrderByDescending(s => s.CreatedAt)
                 .Select(s => MapToUserSessionDto(s))
-                .ToListAsync();
+                .ToList();
 
             return sessions;
         }
@@ -976,22 +797,6 @@ public class SessionManagementService : ISessionManagementService
         };
     }
 
-    private RefreshTokenDto MapToRefreshTokenDto(RefreshToken token)
-    {
-        return new RefreshTokenDto
-        {
-            Id = token.Id,
-            UserId = token.UserId,
-            Token = token.Token,
-            CreatedAt = token.CreatedAt,
-            ExpiresAt = token.ExpiresAt,
-            RevokedAt = token.RevokedAt,
-            RevokedByIp = token.RevokedByIp,
-            IsExpired = token.IsExpired,
-            IsRevoked = token.IsRevoked,
-            IsActive = token.IsActive
-        };
-    }
 
     private (string DeviceName, string DeviceType, string BrowserName, string OperatingSystem) ParseUserAgent(string userAgent)
     {
@@ -1069,8 +874,8 @@ public class SessionManagementService : ISessionManagementService
                 CreatedAt = DateTime.UtcNow
             };
 
-            await _dbContext.AuditLogs.AddAsync(auditLog);
-            await _dbContext.SaveChangesAsync();
+            await _auditLogRepository.AddAsync(auditLog);
+            // Repository methods handle saving automatically
 
             return true;
         }
@@ -1087,13 +892,13 @@ public class SessionManagementService : ISessionManagementService
         {
             var skip = (page - 1) * pageSize;
             
-            var sessions = await _dbContext.UserSessions
-                .Include(s => s.User)
+            var allSessions = await _userSessionRepository.GetIncludingAsync();
+            var sessions = allSessions
                 .Where(s => s.UserId == userId)
                 .OrderByDescending(s => s.CreatedAt)
                 .Skip(skip)
                 .Take(pageSize)
-                .ToListAsync();
+                .ToList();
 
             var loginHistory = sessions.Select(session => new LoginHistoryDto
             {
@@ -1122,6 +927,32 @@ public class SessionManagementService : ISessionManagementService
         catch (Exception ex)
         {
             _logger.LogError(ex, "Error getting user login history: {UserId}", userId);
+            throw;
+        }
+    }
+
+    public async Task<int> GetActiveSessionCountAsync()
+    {
+        try
+        {
+            return await _userSessionRepository.GetActiveSessionCountAsync();
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting active session count");
+            throw;
+        }
+    }
+
+    public async Task<int> GetUserActiveSessionCountAsync(Guid userId)
+    {
+        try
+        {
+            return await _userSessionRepository.GetActiveSessionCountByUserIdAsync(userId);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting user active session count: {UserId}", userId);
             throw;
         }
     }

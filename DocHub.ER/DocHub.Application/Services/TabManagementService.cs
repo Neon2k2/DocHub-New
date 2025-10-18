@@ -6,35 +6,36 @@ using DocHub.Shared.DTOs.Common;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using DocHub.Infrastructure.Data;
 
 namespace DocHub.Application.Services;
 
 public class TabManagementService : ITabManagementService
 {
-    private readonly IRepository<LetterTypeDefinition> _letterTypeRepository;
-    private readonly IRepository<DynamicField> _dynamicFieldRepository;
-    private readonly IRepository<TableSchema> _tableSchemaRepository;
-    private readonly IDbContext _dbContext;
+    private readonly ILetterTypeDefinitionRepository _letterTypeRepository;
+    private readonly IDynamicFieldRepository _dynamicFieldRepository;
+    private readonly ITableSchemaRepository _tableSchemaRepository;
     private readonly ILogger<TabManagementService> _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly IDynamicTableService _dynamicTableService;
+    private readonly DocHubDbContext _context;
 
     public TabManagementService(
-        IRepository<LetterTypeDefinition> letterTypeRepository,
-        IRepository<DynamicField> dynamicFieldRepository,
-        IRepository<TableSchema> tableSchemaRepository,
-        IDbContext dbContext,
+        ILetterTypeDefinitionRepository letterTypeRepository,
+        IDynamicFieldRepository dynamicFieldRepository,
+        ITableSchemaRepository tableSchemaRepository,
         ILogger<TabManagementService> logger,
         ILoggerFactory loggerFactory,
-        IDynamicTableService dynamicTableService)
+        IDynamicTableService dynamicTableService,
+        DocHubDbContext context)
     {
         _letterTypeRepository = letterTypeRepository;
         _dynamicFieldRepository = dynamicFieldRepository;
         _tableSchemaRepository = tableSchemaRepository;
-        _dbContext = dbContext;
         _logger = logger;
         _loggerFactory = loggerFactory;
         _dynamicTableService = dynamicTableService;
+        _context = context;
     }
 
     public async Task<LetterTypeDefinitionDto> CreateLetterTypeAsync(CreateLetterTypeRequest request, string userId)
@@ -47,7 +48,7 @@ public class TabManagementService : ITabManagementService
 
             // Check if a tab with this TypeKey already exists
             _logger.LogInformation("🔍 [TAB-SERVICE] Checking if tab with TypeKey '{TypeKey}' already exists...", request.TypeKey);
-            var existingTab = await _letterTypeRepository.FirstOrDefaultAsync(lt => lt.TypeKey == request.TypeKey);
+            var existingTab = await _letterTypeRepository.GetByTypeKeyAsync(request.TypeKey);
             if (existingTab != null)
             {
                 _logger.LogWarning("⚠️ [TAB-SERVICE] Tab with TypeKey '{TypeKey}' already exists with ID: {Id}", 
@@ -75,7 +76,7 @@ public class TabManagementService : ITabManagementService
             _logger.LogInformation("✅ [TAB-SERVICE] Letter type added to repository");
 
             _logger.LogInformation("💾 [TAB-SERVICE] Saving changes to database...");
-            await _dbContext.SaveChangesAsync();
+            await _context.SaveChangesAsync();
             _logger.LogInformation("✅ [TAB-SERVICE] Changes saved to database successfully");
 
             // Create dynamic fields if provided
@@ -85,6 +86,11 @@ public class TabManagementService : ITabManagementService
             if (request.Fields != null && request.Fields.Any())
             {
                 _logger.LogInformation("🔧 [TAB-SERVICE] Using fields from request.Fields: {FieldCount}", request.Fields.Count);
+                // Set the LetterTypeDefinitionId for all fields
+                foreach (var field in request.Fields)
+                {
+                    field.LetterTypeDefinitionId = letterType.Id;
+                }
                 fieldsToCreate.AddRange(request.Fields);
             }
             // If no fields in request.Fields, try to parse from FieldConfiguration JSON
@@ -99,6 +105,7 @@ public class TabManagementService : ITabManagementService
                         _logger.LogInformation("🔧 [TAB-SERVICE] Parsed {FieldCount} fields from FieldConfiguration", fieldConfig.Fields.Count);
                         fieldsToCreate.AddRange(fieldConfig.Fields.Select(f => new CreateDynamicFieldRequest
                         {
+                            LetterTypeDefinitionId = letterType.Id,
                             FieldKey = f.FieldKey,
                             FieldName = f.FieldName,
                             DisplayName = f.DisplayName,
@@ -140,7 +147,7 @@ public class TabManagementService : ITabManagementService
                 }
 
                 _logger.LogInformation("💾 [TAB-SERVICE] Saving field changes to database...");
-                await _dbContext.SaveChangesAsync();
+                await _context.SaveChangesAsync();
                 _logger.LogInformation("✅ [TAB-SERVICE] Field changes saved successfully");
 
                 // Create dynamic table based on the fields
@@ -198,7 +205,7 @@ public class TabManagementService : ITabManagementService
             letterType.UpdatedAt = DateTime.UtcNow;
 
             await _letterTypeRepository.UpdateAsync(letterType);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Letter type updated successfully: {Id}", id);
             return await MapToDto(letterType);
@@ -225,7 +232,7 @@ public class TabManagementService : ITabManagementService
             letterType.UpdatedAt = DateTime.UtcNow;
 
             await _letterTypeRepository.UpdateAsync(letterType);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Letter type deleted successfully: {Id}", id);
         }
@@ -236,14 +243,40 @@ public class TabManagementService : ITabManagementService
         }
     }
 
+    public async Task<bool> UpdateTabDepartmentAsync(Guid id, string department)
+    {
+        try
+        {
+            var letterType = await _letterTypeRepository.GetByIdAsync(id);
+            if (letterType == null)
+            {
+                return false;
+            }
+
+            letterType.Department = department;
+            letterType.UpdatedAt = DateTime.UtcNow;
+
+            await _letterTypeRepository.UpdateAsync(letterType);
+            // Repository methods handle saving automatically
+
+            _logger.LogInformation("Tab department updated successfully: {Id} to {Department}", id, department);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error updating tab department: {Id}", id);
+            throw;
+        }
+    }
+
     public async Task<IEnumerable<LetterTypeDefinitionDto>> GetLetterTypesAsync()
     {
         try
         {
-            var letterTypes = await _letterTypeRepository.GetAllAsync();
+            var letterTypes = await _letterTypeRepository.GetActiveAsync();
             var result = new List<LetterTypeDefinitionDto>();
 
-            foreach (var letterType in letterTypes.Where(lt => lt.IsActive))
+            foreach (var letterType in letterTypes)
             {
                 _logger.LogInformation("LetterType FieldConfiguration: {FieldConfiguration}", letterType.FieldConfiguration);
                 result.Add(await MapToDto(letterType));
@@ -262,7 +295,7 @@ public class TabManagementService : ITabManagementService
     {
         try
         {
-            var letterType = await _letterTypeRepository.GetByIdAsync(id);
+            var letterType = await _letterTypeRepository.GetByIdWithFieldsAsync(id);
             if (letterType == null || !letterType.IsActive)
             {
                 throw new ArgumentException("Letter type not found");
@@ -295,7 +328,7 @@ public class TabManagementService : ITabManagementService
             };
 
             await _dynamicFieldRepository.AddAsync(field);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Dynamic field created successfully: {FieldKey}", field.FieldKey);
             return MapFieldToDto(field);
@@ -342,7 +375,7 @@ public class TabManagementService : ITabManagementService
             field.UpdatedAt = DateTime.UtcNow;
 
             await _dynamicFieldRepository.UpdateAsync(field);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Dynamic field updated successfully: {Id}", id);
             return MapFieldToDto(field);
@@ -365,7 +398,7 @@ public class TabManagementService : ITabManagementService
             }
 
             await _dynamicFieldRepository.DeleteAsync(field);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Dynamic field deleted successfully: {Id}", id);
         }
@@ -380,11 +413,17 @@ public class TabManagementService : ITabManagementService
     {
         try
         {
-            var fields = await _dynamicFieldRepository.GetAllAsync();
-            return fields
-                .Where(f => f.LetterTypeDefinitionId == letterTypeId)
+            _logger.LogInformation("🔍 [FIELD-RETRIEVAL] Getting fields for letter type: {LetterTypeId}", letterTypeId);
+            var fields = await _dynamicFieldRepository.GetByLetterTypeIdAsync(letterTypeId);
+            _logger.LogInformation("🔍 [FIELD-RETRIEVAL] Found {FieldCount} fields for letter type: {LetterTypeId}", fields.Count(), letterTypeId);
+            
+            var result = fields
                 .OrderBy(f => f.OrderIndex)
-                .Select(MapFieldToDto);
+                .Select(MapFieldToDto)
+                .ToList();
+                
+            _logger.LogInformation("🔍 [FIELD-RETRIEVAL] Mapped {FieldCount} field DTOs for letter type: {LetterTypeId}", result.Count, letterTypeId);
+            return result;
         }
         catch (Exception ex)
         {
@@ -396,7 +435,23 @@ public class TabManagementService : ITabManagementService
 
     private async Task<LetterTypeDefinitionDto> MapToDto(LetterTypeDefinition letterType)
     {
-        var fields = await GetFieldsAsync(letterType.Id);
+        _logger.LogInformation("🔍 [MAP-DTO] Mapping letter type to DTO: {LetterTypeId}", letterType.Id);
+        
+        // Use the already loaded DynamicFields if available, otherwise fetch them
+        IEnumerable<DynamicFieldDto> fieldDtos;
+        if (letterType.DynamicFields != null && letterType.DynamicFields.Any())
+        {
+            _logger.LogInformation("🔍 [MAP-DTO] Using pre-loaded DynamicFields: {FieldCount}", letterType.DynamicFields.Count);
+            fieldDtos = letterType.DynamicFields
+                .OrderBy(f => f.OrderIndex)
+                .Select(MapFieldToDto)
+                .ToList();
+        }
+        else
+        {
+            _logger.LogInformation("🔍 [MAP-DTO] DynamicFields not loaded, fetching from database");
+            fieldDtos = await GetFieldsAsync(letterType.Id);
+        }
 
         var dto = new LetterTypeDefinitionDto
         {
@@ -408,12 +463,13 @@ public class TabManagementService : ITabManagementService
             FieldConfiguration = letterType.FieldConfiguration,
             TableSchema = letterType.TableSchema,
             IsActive = letterType.IsActive,
-            Fields = fields.ToList(),
+            Fields = fieldDtos.ToList(),
             CreatedAt = letterType.CreatedAt,
             UpdatedAt = letterType.UpdatedAt
         };
 
-        _logger.LogInformation("Mapped DTO FieldConfiguration: {FieldConfiguration}", dto.FieldConfiguration);
+        _logger.LogInformation("🔍 [MAP-DTO] Mapped DTO FieldConfiguration: {FieldConfiguration}", dto.FieldConfiguration);
+        _logger.LogInformation("🔍 [MAP-DTO] Mapped DTO Fields count: {FieldCount}", dto.Fields.Count);
         return dto;
     }
 
@@ -442,10 +498,10 @@ public class TabManagementService : ITabManagementService
         {
             _logger.LogInformation("🏗️ [TAB-SERVICE] Creating dynamic table for tab: {TabName}", tabName);
 
-            // Convert fields to ColumnDefinitions
+            // Convert fields to ColumnDefinitions using FieldName (Excel headers) as column names
             var columns = fields.Select(field => new ColumnDefinition
             {
-                ColumnName = field.FieldKey,
+                ColumnName = field.FieldName, // Use FieldName directly as column name
                 DataType = MapFieldTypeToSqlType(field.FieldType),
                 MaxLength = GetMaxLengthForFieldType(field.FieldType),
                 IsNullable = !field.IsRequired,
@@ -475,6 +531,18 @@ public class TabManagementService : ITabManagementService
     {
         // All columns are string type with max length 255
         return 255;
+    }
+
+    private static string SanitizeColumnName(string columnName)
+    {
+        // Remove special characters and replace spaces with underscores
+        var sanitized = System.Text.RegularExpressions.Regex.Replace(columnName, @"[^a-zA-Z0-9_]", "_");
+        
+        // Ensure it starts with a letter or underscore
+        if (char.IsDigit(sanitized[0]))
+            sanitized = "_" + sanitized;
+
+        return sanitized;
     }
 }
 

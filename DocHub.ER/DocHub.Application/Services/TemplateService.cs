@@ -1,5 +1,6 @@
 using DocHub.Core.Entities;
 using DocHub.Core.Interfaces;
+using DocHub.Core.Interfaces.Repositories;
 using Microsoft.Extensions.Logging;
 using Microsoft.EntityFrameworkCore;
 using DocHub.Infrastructure.Data;
@@ -9,13 +10,13 @@ namespace DocHub.Application.Services;
 public class TemplateService : ITemplateService
 {
     private readonly IRepository<DocumentTemplate> _templateRepository;
-    private readonly IDbContext _dbContext;
+    private readonly IFileReferenceRepository _fileReferenceRepository;
     private readonly ILogger<TemplateService> _logger;
 
-    public TemplateService(IRepository<DocumentTemplate> templateRepository, IDbContext dbContext, ILogger<TemplateService> logger)
+    public TemplateService(IRepository<DocumentTemplate> templateRepository, IFileReferenceRepository fileReferenceRepository, ILogger<TemplateService> logger)
     {
         _templateRepository = templateRepository;
-        _dbContext = dbContext;
+        _fileReferenceRepository = fileReferenceRepository;
         _logger = logger;
     }
 
@@ -64,8 +65,7 @@ public class TemplateService : ITemplateService
                 IsActive = true
             };
 
-            await ((DocHubDbContext)_dbContext).FileReferences.AddAsync(fileReference);
-            await _dbContext.SaveChangesAsync();
+            await _fileReferenceRepository.AddAsync(fileReference);
 
             var template = new DocumentTemplate
             {
@@ -78,7 +78,6 @@ public class TemplateService : ITemplateService
             };
 
             await _templateRepository.AddAsync(template);
-            await _dbContext.SaveChangesAsync();
 
             _logger.LogInformation("Template created successfully: {TemplateId}", template.Id);
             return template;

@@ -23,7 +23,6 @@ public class DocHubDbContext : DbContext, IDbContext
     public DbSet<EmailJob> EmailJobs => Set<EmailJob>();
     public DbSet<EmailTemplate> EmailTemplates => Set<EmailTemplate>();
     public DbSet<AuditLog> AuditLogs => Set<AuditLog>();
-    public DbSet<WebhookEvent> WebhookEvents => Set<WebhookEvent>();
     public DbSet<TableSchema> TableSchemas => Set<TableSchema>();
     public DbSet<UserSession> UserSessions => Set<UserSession>();
     public DbSet<RefreshToken> RefreshTokens => Set<RefreshToken>();
@@ -154,6 +153,12 @@ public class DocHubDbContext : DbContext, IDbContext
                 .OnDelete(DeleteBehavior.Restrict);
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("GETUTCDATE()");
             entity.Property(e => e.UpdatedAt).HasDefaultValueSql("GETUTCDATE()");
+            
+            // Performance indexes
+            entity.HasIndex(e => e.LetterTypeDefinitionId).HasDatabaseName("IX_ExcelUploads_LetterTypeDefinitionId");
+            entity.HasIndex(e => e.ProcessedBy).HasDatabaseName("IX_ExcelUploads_ProcessedBy");
+            entity.HasIndex(e => e.CreatedAt).HasDatabaseName("IX_ExcelUploads_CreatedAt");
+            entity.HasIndex(e => new { e.LetterTypeDefinitionId, e.CreatedAt }).HasDatabaseName("IX_ExcelUploads_LetterType_CreatedAt");
         });
 
         // Configure GeneratedDocument entity
@@ -223,6 +228,16 @@ public class DocHubDbContext : DbContext, IDbContext
             entity.HasIndex(e => e.SentBy).HasDatabaseName("IX_EmailJobs_SentBy");
             entity.HasIndex(e => e.DocumentId).HasDatabaseName("IX_EmailJobs_DocumentId");
             entity.HasIndex(e => new { e.Status, e.CreatedAt }).HasDatabaseName("IX_EmailJobs_Status_CreatedAt");
+            
+            // Critical composite indexes for email jobs pagination and filtering
+            entity.HasIndex(e => new { e.CreatedAt, e.Status }).HasDatabaseName("IX_EmailJobs_CreatedAt_Status");
+            entity.HasIndex(e => new { e.SentBy, e.CreatedAt }).HasDatabaseName("IX_EmailJobs_SentBy_CreatedAt");
+            entity.HasIndex(e => new { e.SentBy, e.Status, e.CreatedAt }).HasDatabaseName("IX_EmailJobs_SentBy_Status_CreatedAt");
+            entity.HasIndex(e => new { e.LetterTypeDefinitionId, e.CreatedAt }).HasDatabaseName("IX_EmailJobs_LetterType_CreatedAt");
+            entity.HasIndex(e => new { e.ExcelUploadId, e.CreatedAt }).HasDatabaseName("IX_EmailJobs_ExcelUpload_CreatedAt");
+            
+            // Indexes for date range queries
+            entity.HasIndex(e => new { e.CreatedAt, e.SentBy, e.Status }).HasDatabaseName("IX_EmailJobs_CreatedAt_SentBy_Status");
         });
 
         // Configure AuditLog entity
@@ -234,13 +249,13 @@ public class DocHubDbContext : DbContext, IDbContext
                 .HasForeignKey(e => e.UserId)
                 .OnDelete(DeleteBehavior.SetNull);
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("GETUTCDATE()");
-        });
-
-        // Configure WebhookEvent entity
-        modelBuilder.Entity<WebhookEvent>(entity =>
-        {
-            entity.HasKey(e => e.Id);
-            entity.Property(e => e.CreatedAt).HasDefaultValueSql("GETUTCDATE()");
+            
+            // Performance indexes for audit queries
+            entity.HasIndex(e => e.UserId).HasDatabaseName("IX_AuditLogs_UserId");
+            entity.HasIndex(e => e.Action).HasDatabaseName("IX_AuditLogs_Action");
+            entity.HasIndex(e => e.CreatedAt).HasDatabaseName("IX_AuditLogs_CreatedAt");
+            entity.HasIndex(e => new { e.UserId, e.CreatedAt }).HasDatabaseName("IX_AuditLogs_UserId_CreatedAt");
+            entity.HasIndex(e => new { e.Action, e.CreatedAt }).HasDatabaseName("IX_AuditLogs_Action_CreatedAt");
         });
 
         // Configure TableSchema entity
@@ -258,6 +273,11 @@ public class DocHubDbContext : DbContext, IDbContext
                 .OnDelete(DeleteBehavior.Cascade);
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("GETUTCDATE()");
             entity.Property(e => e.UpdatedAt).HasDefaultValueSql("GETUTCDATE()");
+            
+            // Performance indexes
+            entity.HasIndex(e => e.LetterTypeDefinitionId).HasDatabaseName("IX_TableSchemas_LetterTypeDefinitionId");
+            entity.HasIndex(e => e.ExcelUploadId).HasDatabaseName("IX_TableSchemas_ExcelUploadId");
+            entity.HasIndex(e => e.CreatedAt).HasDatabaseName("IX_TableSchemas_CreatedAt");
         });
 
         // Configure UserSession entity
@@ -273,6 +293,11 @@ public class DocHubDbContext : DbContext, IDbContext
             entity.HasIndex(e => e.SessionToken).IsUnique();
             entity.HasIndex(e => e.UserId);
             entity.HasIndex(e => e.IpAddress);
+            
+            // Performance indexes
+            entity.HasIndex(e => e.LastActivityAt).HasDatabaseName("IX_UserSessions_LastActivityAt");
+            entity.HasIndex(e => new { e.UserId, e.LastActivityAt }).HasDatabaseName("IX_UserSessions_UserId_LastActivityAt");
+            entity.HasIndex(e => new { e.IsActive, e.LastActivityAt }).HasDatabaseName("IX_UserSessions_IsActive_LastActivityAt");
         });
 
         // Configure RefreshToken entity
@@ -286,6 +311,11 @@ public class DocHubDbContext : DbContext, IDbContext
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("GETUTCDATE()");
             entity.HasIndex(e => e.Token).IsUnique();
             entity.HasIndex(e => e.UserId);
+            
+            // Performance indexes
+            entity.HasIndex(e => e.CreatedAt).HasDatabaseName("IX_RefreshTokens_CreatedAt");
+            entity.HasIndex(e => e.ExpiresAt).HasDatabaseName("IX_RefreshTokens_ExpiresAt");
+            entity.HasIndex(e => new { e.UserId, e.ExpiresAt }).HasDatabaseName("IX_RefreshTokens_UserId_ExpiresAt");
         });
 
         // Configure Permission entity
@@ -312,6 +342,10 @@ public class DocHubDbContext : DbContext, IDbContext
                 .OnDelete(DeleteBehavior.Cascade);
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("GETUTCDATE()");
             entity.HasIndex(e => new { e.RoleId, e.PermissionId }).IsUnique();
+            
+            // Performance indexes
+            entity.HasIndex(e => e.RoleId).HasDatabaseName("IX_RolePermissions_RoleId");
+            entity.HasIndex(e => e.PermissionId).HasDatabaseName("IX_RolePermissions_PermissionId");
         });
 
         // Configure EmailTemplate entity
@@ -325,6 +359,19 @@ public class DocHubDbContext : DbContext, IDbContext
             entity.Property(e => e.CreatedAt).HasDefaultValueSql("GETUTCDATE()");
             entity.Property(e => e.UpdatedAt).HasDefaultValueSql("GETUTCDATE()");
             entity.HasIndex(e => e.LetterTypeDefinitionId).IsUnique();
+            
+            // Performance indexes
+            entity.HasIndex(e => e.Subject).HasDatabaseName("IX_EmailTemplates_Subject");
+            entity.HasIndex(e => e.CreatedAt).HasDatabaseName("IX_EmailTemplates_CreatedAt");
+        });
+
+        // Performance indexes for EmailJobs queries
+        modelBuilder.Entity<EmailJob>(entity =>
+        {
+            entity.HasIndex(e => e.SentBy).HasDatabaseName("IX_EmailJobs_SentBy");
+            entity.HasIndex(e => e.CreatedAt).HasDatabaseName("IX_EmailJobs_CreatedAt");
+            entity.HasIndex(e => e.Status).HasDatabaseName("IX_EmailJobs_Status");
+            entity.HasIndex(e => new { e.SentBy, e.CreatedAt }).HasDatabaseName("IX_EmailJobs_SentBy_CreatedAt");
         });
 
     }

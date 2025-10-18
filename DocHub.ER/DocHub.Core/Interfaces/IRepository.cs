@@ -22,4 +22,7 @@ public interface IRepository<T> where T : class
     Task<IEnumerable<T>> GetPagedAsync(int page, int pageSize, Expression<Func<T, bool>>? predicate = null, Expression<Func<T, object>>? orderBy = null, bool ascending = true);
     Task<IEnumerable<T>> GetIncludingAsync(Expression<Func<T, bool>>? predicate = null, params Expression<Func<T, object>>[] includeProperties);
     Task<T?> GetFirstIncludingAsync(Expression<Func<T, bool>> predicate, params Expression<Func<T, object>>[] includeProperties);
+    
+    // For complex queries that need IQueryable
+    IQueryable<T> GetQueryable();
 }

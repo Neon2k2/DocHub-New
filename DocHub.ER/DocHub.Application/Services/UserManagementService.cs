@@ -1,9 +1,8 @@
-using DocHub.Core.Interfaces;
 using DocHub.Core.Entities;
+using DocHub.Core.Interfaces;
 using DocHub.Core.Interfaces.Repositories;
 using DocHub.Shared.DTOs.Common;
 using DocHub.Shared.DTOs.Users;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,16 +11,20 @@ namespace DocHub.Application.Services;
 
 public class UserManagementService : IUserManagementService
 {
-    private readonly IDbContext _dbContext;
     private readonly IUserRepository _userRepository;
+    private readonly IRoleRepository _roleRepository;
+    private readonly IUserRoleRepository _userRoleRepository;
+    private readonly IAuditLogRepository _auditLogRepository;
     private readonly IPasswordPolicyService _passwordPolicyService;
     private readonly ILogger<UserManagementService> _logger;
     private readonly ICacheService _cacheService;
 
-    public UserManagementService(IDbContext dbContext, IUserRepository userRepository, IPasswordPolicyService passwordPolicyService, ILogger<UserManagementService> logger, ICacheService cacheService)
+    public UserManagementService(IUserRepository userRepository, IRoleRepository roleRepository, IUserRoleRepository userRoleRepository, IAuditLogRepository auditLogRepository, IPasswordPolicyService passwordPolicyService, ILogger<UserManagementService> logger, ICacheService cacheService)
     {
-        _dbContext = dbContext;
         _userRepository = userRepository;
+        _roleRepository = roleRepository;
+        _userRoleRepository = userRoleRepository;
+        _auditLogRepository = auditLogRepository;
         _passwordPolicyService = passwordPolicyService;
         _logger = logger;
         _cacheService = cacheService;
@@ -36,59 +39,31 @@ public class UserManagementService : IUserManagementService
             
             return await _cacheService.GetOrSetAsync(cacheKey, async () =>
             {
-                var query = _dbContext.Users
-                    .Include(u => u.UserRoles)
-                    .ThenInclude(ur => ur.Role)
-                    .AsQueryable();
+                var users = await _userRepository.GetUsersWithFiltersAsync(
+                    request.SearchTerm, 
+                    request.Role, 
+                    request.Department, 
+                    request.IsActive);
 
-                // Apply filters
-                if (!string.IsNullOrEmpty(request.SearchTerm))
+                // Apply sorting in memory (for complex sorting, consider moving to repository)
+                var sortedUsers = request.SortBy?.ToLower() switch
                 {
-                    var searchTerm = request.SearchTerm.ToLower();
-                    query = query.Where(u => 
-                        u.Username.ToLower().Contains(searchTerm) ||
-                        u.Email.ToLower().Contains(searchTerm) ||
-                        u.FirstName.ToLower().Contains(searchTerm) ||
-                        u.LastName.ToLower().Contains(searchTerm) ||
-                        (u.Department != null && u.Department.ToLower().Contains(searchTerm)) ||
-                        (u.EmployeeId != null && u.EmployeeId.ToLower().Contains(searchTerm))
-                    );
-                }
-
-                if (!string.IsNullOrEmpty(request.Role))
-                {
-                    query = query.Where(u => u.UserRoles.Any(ur => ur.Role.Name == request.Role));
-                }
-
-                if (!string.IsNullOrEmpty(request.Department))
-                {
-                    query = query.Where(u => u.Department == request.Department);
-                }
-
-                if (request.IsActive.HasValue)
-                {
-                    query = query.Where(u => u.IsActive == request.IsActive.Value);
-                }
-
-                // Apply sorting
-                query = request.SortBy?.ToLower() switch
-                {
-                    "username" => request.SortDirection == "asc" ? query.OrderBy(u => u.Username) : query.OrderByDescending(u => u.Username),
-                    "email" => request.SortDirection == "asc" ? query.OrderBy(u => u.Email) : query.OrderByDescending(u => u.Email),
-                    "firstname" => request.SortDirection == "asc" ? query.OrderBy(u => u.FirstName) : query.OrderByDescending(u => u.FirstName),
-                    "lastname" => request.SortDirection == "asc" ? query.OrderBy(u => u.LastName) : query.OrderByDescending(u => u.LastName),
-                    "department" => request.SortDirection == "asc" ? query.OrderBy(u => u.Department) : query.OrderByDescending(u => u.Department),
-                    "lastlogin" => request.SortDirection == "asc" ? query.OrderBy(u => u.LastLoginAt) : query.OrderByDescending(u => u.LastLoginAt),
-                    _ => request.SortDirection == "asc" ? query.OrderBy(u => u.CreatedAt) : query.OrderByDescending(u => u.CreatedAt)
+                    "username" => request.SortDirection == "asc" ? users.OrderBy(u => u.Username) : users.OrderByDescending(u => u.Username),
+                    "email" => request.SortDirection == "asc" ? users.OrderBy(u => u.Email) : users.OrderByDescending(u => u.Email),
+                    "firstname" => request.SortDirection == "asc" ? users.OrderBy(u => u.FirstName) : users.OrderByDescending(u => u.FirstName),
+                    "lastname" => request.SortDirection == "asc" ? users.OrderBy(u => u.LastName) : users.OrderByDescending(u => u.LastName),
+                    "department" => request.SortDirection == "asc" ? users.OrderBy(u => u.Department) : users.OrderByDescending(u => u.Department),
+                    "lastlogin" => request.SortDirection == "asc" ? users.OrderBy(u => u.LastLoginAt) : users.OrderByDescending(u => u.LastLoginAt),
+                    _ => request.SortDirection == "asc" ? users.OrderBy(u => u.CreatedAt) : users.OrderByDescending(u => u.CreatedAt)
                 };
 
-                var totalCount = await query.CountAsync();
-                var users = await query
+                var totalCount = sortedUsers.Count();
+                var pagedUsers = sortedUsers
                     .Skip((request.Page - 1) * request.PageSize)
                     .Take(request.PageSize)
-                    .ToListAsync();
+                    .ToList();
 
-                var userDtos = users.Select(u => MapToUserDto(u)).ToList();
+                var userDtos = pagedUsers.Select(u => MapToUserDto(u)).ToList();
 
                 return new PaginatedResponse<UserDto>
                 {
@@ -111,10 +86,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var user = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .FirstOrDefaultAsync(u => u.Id == userId);
+            var user = await _userRepository.GetByIdWithRolesAsync(userId);
 
             return user != null ? MapToUserDto(user) : null;
         }
@@ -172,7 +144,6 @@ public class UserManagementService : IUserManagementService
             };
 
             await _userRepository.AddAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Assign roles
             _logger.LogInformation("🔍 [CREATE-USER] Role assignment - Request.Roles: {Roles}", string.Join(", ", request.Roles));
@@ -206,10 +177,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var user = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .FirstOrDefaultAsync(u => u.Id == userId);
+            var user = await _userRepository.GetByIdWithRolesAsync(userId);
 
             if (user == null)
             {
@@ -290,8 +258,6 @@ public class UserManagementService : IUserManagementService
                 _logger.LogInformation("✅ [UPDATE-USER] Roles updated successfully for user: {UserId}", userId);
             }
 
-            await _dbContext.SaveChangesAsync();
-
             // Log activity
             await LogUserActivityAsync(userId, "USER_UPDATED", $"User updated by {currentUserId}", "", "");
 
@@ -319,7 +285,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "USER_DELETED", $"User deleted by {currentUserId}", "", "");
@@ -347,7 +312,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             var action = isActive ? "USER_ACTIVATED" : "USER_DEACTIVATED";
@@ -396,7 +360,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "PASSWORD_CHANGED", "Password changed", "", "");
@@ -429,7 +392,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // TODO: Send email with reset token
             _logger.LogInformation("Password reset token generated for user: {Email}", request.Email);
@@ -448,8 +410,7 @@ public class UserManagementService : IUserManagementService
         try
         {
             // Find user with reset token
-            var user = await _dbContext.Users
-                .FirstOrDefaultAsync(u => u.Notes != null && u.Notes.Contains($"RESET_TOKEN:{request.Token}:"));
+            var user = await _userRepository.GetByResetTokenAsync(request.Token);
 
             if (user == null)
             {
@@ -481,7 +442,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(user.Id, "PASSWORD_RESET", "Password reset via token", "", "");
@@ -510,7 +470,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "PASSWORD_FORCE_CHANGED", $"Password force changed by {currentUserId}", "", "");
@@ -532,21 +491,15 @@ public class UserManagementService : IUserManagementService
             var startOfMonth = new DateTime(now.Year, now.Month, 1);
             var last24Hours = now.AddHours(-24);
 
-            var totalUsers = await _dbContext.Users.CountAsync();
-            var activeUsers = await _dbContext.Users.CountAsync(u => u.IsActive);
-            var inactiveUsers = totalUsers - activeUsers;
-            var newUsersThisMonth = await _dbContext.Users.CountAsync(u => u.CreatedAt >= startOfMonth);
-            var recentLogins = await _dbContext.Users.CountAsync(u => u.LastLoginAt >= last24Hours);
+            var userStats = await _userRepository.GetUserStatsAsync();
+            var usersByRole = await _userRepository.GetUsersByRoleStatsAsync();
+            var usersByDepartment = await _userRepository.GetUsersByDepartmentStatsAsync();
 
-            var usersByRole = await _dbContext.UserRoles
-                .Include(ur => ur.Role)
-                .GroupBy(ur => ur.Role.Name)
-                .ToDictionaryAsync(g => g.Key, g => g.Count());
-
-            var usersByDepartment = await _dbContext.Users
-                .Where(u => !string.IsNullOrEmpty(u.Department))
-                .GroupBy(u => u.Department!)
-                .ToDictionaryAsync(g => g.Key, g => g.Count());
+            var totalUsers = userStats["TotalUsers"];
+            var activeUsers = userStats["ActiveUsers"];
+            var inactiveUsers = userStats["InactiveUsers"];
+            var newUsersThisMonth = userStats["NewUsersThisMonth"];
+            var recentLogins = userStats["RecentLogins"];
 
             return new UserStatsDto
             {
@@ -570,12 +523,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var users = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .OrderByDescending(u => u.CreatedAt)
-                .Take(count)
-                .ToListAsync();
+            var users = await _userRepository.GetRecentUsersAsync(count);
 
             var userDtos = users.Select(u => MapToUserDto(u)).ToList();
             return userDtos;
@@ -591,11 +539,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var users = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .Where(u => u.UserRoles.Any(ur => ur.Role.Name == role))
-                .ToListAsync();
+            var users = await _userRepository.GetUsersByRoleNameAsync(role);
 
             var userDtos = users.Select(u => MapToUserDto(u)).ToList();
             return userDtos;
@@ -611,11 +555,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var users = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .Where(u => u.Department == department)
-                .ToListAsync();
+            var users = await _userRepository.GetUsersByDepartmentAsync(department);
 
             var userDtos = users.Select(u => MapToUserDto(u)).ToList();
             return userDtos;
@@ -631,20 +571,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var searchLower = searchTerm.ToLower();
-            var users = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .Where(u => 
-                    u.Username.ToLower().Contains(searchLower) ||
-                    u.Email.ToLower().Contains(searchLower) ||
-                    u.FirstName.ToLower().Contains(searchLower) ||
-                    u.LastName.ToLower().Contains(searchLower) ||
-                    (u.Department != null && u.Department.ToLower().Contains(searchLower)) ||
-                    (u.EmployeeId != null && u.EmployeeId.ToLower().Contains(searchLower))
-                )
-                .Take(limit)
-                .ToListAsync();
+            var users = await _userRepository.SearchUsersAsync(searchTerm, limit);
 
             var userDtos = users.Select(u => MapToUserDto(u)).ToList();
 
@@ -661,12 +588,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var cutoffDate = DateTime.UtcNow.AddDays(-daysSinceLastLogin);
-            var users = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .Where(u => u.LastLoginAt == null || u.LastLoginAt < cutoffDate)
-                .ToListAsync();
+            var users = await _userRepository.GetInactiveUsersAsync(daysSinceLastLogin);
 
             var userDtos = users.Select(u => MapToUserDto(u)).ToList();
 
@@ -683,11 +605,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var users = await _dbContext.Users
-                .Include(u => u.UserRoles)
-                .ThenInclude(ur => ur.Role)
-                .Where(u => u.CreatedAt >= startDate && u.CreatedAt <= endDate)
-                .ToListAsync();
+            var users = await _userRepository.GetUsersCreatedInDateRangeAsync(startDate, endDate);
 
             var userDtos = users.Select(u => MapToUserDto(u)).ToList();
             return userDtos;
@@ -713,7 +631,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "ACCOUNT_LOCKED", $"Account locked by {currentUserId}. Reason: {reason}", "", "");
@@ -742,7 +659,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "ACCOUNT_UNLOCKED", $"Account unlocked by {currentUserId}", "", "");
@@ -770,7 +686,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             return true;
         }
@@ -814,7 +729,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "PROFILE_IMAGE_UPDATED", "Profile image updated", "", "");
@@ -842,7 +756,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "PROFILE_IMAGE_DELETED", "Profile image deleted", "", "");
@@ -870,7 +783,6 @@ public class UserManagementService : IUserManagementService
             user.UpdatedAt = DateTime.UtcNow;
 
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Log activity
             await LogUserActivityAsync(userId, "USER_NOTES_UPDATED", $"Notes updated by {currentUserId}", "", "");
@@ -888,17 +800,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var users = await _dbContext.Users
-                .Where(u => userIds.Contains(u.Id))
-                .ToListAsync();
-
-            foreach (var user in users)
-            {
-                user.IsActive = isActive;
-                user.UpdatedAt = DateTime.UtcNow;
-            }
-
-            await _dbContext.SaveChangesAsync();
+            await _userRepository.BulkUpdateUserStatusAsync(userIds, isActive);
 
             // Log activity
             var action = isActive ? "BULK_USER_ACTIVATED" : "BULK_USER_DEACTIVATED";
@@ -938,17 +840,7 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var users = await _dbContext.Users
-                .Where(u => userIds.Contains(u.Id))
-                .ToListAsync();
-
-            foreach (var user in users)
-            {
-                user.IsActive = false;
-                user.UpdatedAt = DateTime.UtcNow;
-            }
-
-            await _dbContext.SaveChangesAsync();
+            await _userRepository.BulkDeleteUsersAsync(userIds);
 
             // Log activity
             await LogUserActivityAsync(Guid.Empty, "BULK_USERS_DELETED", $"Bulk deleted {userIds.Count} users by {currentUserId}", "", "");
@@ -966,14 +858,9 @@ public class UserManagementService : IUserManagementService
     {
         try
         {
-            var activities = await _dbContext.AuditLogs
-                .Where(a => a.UserId == userId)
-                .OrderByDescending(a => a.CreatedAt)
-                .Skip((page - 1) * pageSize)
-                .Take(pageSize)
-                .ToListAsync();
+            var activities = await _auditLogRepository.GetByUserIdAsync(userId, page, pageSize);
 
-            return activities;
+            return activities.ToList();
         }
         catch (Exception ex)
         {
@@ -996,8 +883,7 @@ public class UserManagementService : IUserManagementService
                 CreatedAt = DateTime.UtcNow
             };
 
-            await _dbContext.AuditLogs.AddAsync(auditLog);
-            await _dbContext.SaveChangesAsync();
+            await _auditLogRepository.AddAsync(auditLog);
 
             return true;
         }
@@ -1011,39 +897,12 @@ public class UserManagementService : IUserManagementService
     // Helper methods
     private async Task AssignRolesToUserAsync(Guid userId, List<string> roleNames)
     {
-        var user = await _dbContext.Users
-            .Include(u => u.UserRoles)
-            .FirstOrDefaultAsync(u => u.Id == userId);
-
-        if (user == null) return;
-
-        // Remove existing roles
-        var existingRoles = user.UserRoles.ToList();
-        foreach (var role in existingRoles)
-        {
-            _dbContext.UserRoles.Remove(role);
-        }
-
-        // Add new roles
-        foreach (var roleName in roleNames)
-        {
-            var role = await _dbContext.Roles.FirstOrDefaultAsync(r => r.Name == roleName);
-            if (role != null)
-            {
-                user.UserRoles.Add(new UserRole
-                {
-                    UserId = userId,
-                    RoleId = role.Id,
-                    AssignedAt = DateTime.UtcNow
-                });
-            }
-        }
+        await _userRoleRepository.AssignRolesToUserAsync(userId, roleNames);
     }
 
     private async Task UpdateUserRolesAsync(Guid userId, List<string> roleNames)
     {
         await AssignRolesToUserAsync(userId, roleNames);
-        await _dbContext.SaveChangesAsync();
     }
 
     private UserDto MapToUserDto(User user)
@@ -1162,5 +1021,37 @@ public class UserManagementService : IUserManagementService
     {
         // TODO: Implement phone verification token generation
         return await Task.FromResult("phone-verification-token");
+    }
+
+    public async Task<List<string>> GetUserRolesAsync(Guid userId)
+    {
+        try
+        {
+            var userRoles = await _userRoleRepository.GetByUserIdAsync(userId);
+            var roleNames = userRoles.Select(ur => ur.Role.Name).ToList();
+
+            return roleNames;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting user roles for user: {UserId}", userId);
+            throw;
+        }
+    }
+
+    public async Task<List<UserDto>> GetAllUsersForDebugAsync()
+    {
+        try
+        {
+            var users = await _userRepository.GetUsersWithRolesAsync();
+
+            var userDtos = users.Select(u => MapToUserDto(u)).ToList();
+            return userDtos;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting all users for debug");
+            throw;
+        }
     }
 }

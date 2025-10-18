@@ -10,8 +10,41 @@ using System.Text;
 using DocHub.Application.Hubs;
 using DocHub.Application.Middleware;
 using Syncfusion.Licensing;
+using Serilog;
+using Serilog.Events;
 
 var builder = WebApplication.CreateBuilder(args);
+
+// Debug configuration loading
+Console.WriteLine($"🔍 [STARTUP] Environment: {builder.Environment.EnvironmentName}");
+Console.WriteLine($"🔍 [STARTUP] Content Root: {builder.Environment.ContentRootPath}");
+Console.WriteLine($"🔍 [STARTUP] Configuration Sources: {string.Join(", ", builder.Configuration.Sources.Select(s => s.GetType().Name))}");
+
+// Configure Serilog
+Log.Logger = new LoggerConfiguration()
+    .MinimumLevel.Debug()
+    .MinimumLevel.Override("Microsoft", LogEventLevel.Information)
+    .MinimumLevel.Override("Microsoft.AspNetCore", LogEventLevel.Warning)
+    .MinimumLevel.Override("Microsoft.EntityFrameworkCore", LogEventLevel.Warning)
+    .Enrich.FromLogContext()
+    .Enrich.WithEnvironmentName()
+    .Enrich.WithMachineName()
+    .Enrich.WithProcessId()
+    .Enrich.WithThreadId()
+    .WriteTo.Console(
+        outputTemplate: "[{Timestamp:HH:mm:ss} {Level:u3}] {Message:lj} {Properties:j}{NewLine}{Exception}")
+    .WriteTo.File(
+        path: Path.Combine("logs", "dochub-.log"),
+        rollingInterval: RollingInterval.Day,
+        retainedFileCountLimit: 7, // Keep logs for 7 days
+        fileSizeLimitBytes: 10 * 1024 * 1024, // 10MB per file
+        rollOnFileSizeLimit: true,
+        outputTemplate: "[{Timestamp:yyyy-MM-dd HH:mm:ss.fff zzz} {Level:u3}] {Message:lj} {Properties:j}{NewLine}{Exception}",
+        shared: true)
+    .CreateLogger();
+
+// Use Serilog for logging
+builder.Host.UseSerilog();
 
 // Add services to the container.
 builder.Services.AddControllers();
@@ -192,16 +225,40 @@ builder.Services.AddDbContextPool<DocHubDbContext>(options =>
 builder.Services.AddScoped<IDbContext>(provider => provider.GetRequiredService<DocHubDbContext>());
 builder.Services.AddScoped(typeof(IRepository<>), typeof(Repository<>));
 builder.Services.AddScoped<IUserRepository, UserRepository>();
+builder.Services.AddScoped<IRoleRepository, RoleRepository>();
+builder.Services.AddScoped<IUserRoleRepository, UserRoleRepository>();
+builder.Services.AddScoped<IAuditLogRepository, AuditLogRepository>();
+builder.Services.AddScoped<IExcelUploadRepository, ExcelUploadRepository>();
+builder.Services.AddScoped<IEmailJobRepository, EmailJobRepository>();
+builder.Services.AddScoped<IEmailTemplateRepository, EmailTemplateRepository>();
+builder.Services.AddScoped<ILetterTypeDefinitionRepository, LetterTypeDefinitionRepository>();
+builder.Services.AddScoped<IDynamicFieldRepository, DynamicFieldRepository>();
+builder.Services.AddScoped<ITableSchemaRepository, TableSchemaRepository>();
+builder.Services.AddScoped<IGeneratedDocumentRepository, GeneratedDocumentRepository>();
+builder.Services.AddScoped<IDocumentTemplateRepository, DocumentTemplateRepository>();
+builder.Services.AddScoped<ISignatureRepository, SignatureRepository>();
+builder.Services.AddScoped<IUserSessionRepository, UserSessionRepository>();
+builder.Services.AddScoped<IRefreshTokenRepository, RefreshTokenRepository>();
+builder.Services.AddScoped<IPermissionRepository, PermissionRepository>();
+builder.Services.AddScoped<IRolePermissionRepository, RolePermissionRepository>();
+builder.Services.AddScoped<IFileReferenceRepository, FileReferenceRepository>();
 builder.Services.AddScoped<TableSchemaRepository>();
+
+// MediatR for CQRS
+builder.Services.AddMediatR(cfg => {
+    cfg.RegisterServicesFromAssembly(typeof(Program).Assembly);
+    cfg.RegisterServicesFromAssembly(typeof(DocHub.Application.Handlers.Tabs.CreateLetterTypeCommandHandler).Assembly);
+});
+
+// CQRS Service
+builder.Services.AddScoped<ICQRSService, CQRSService>();
 
 // Services
 builder.Services.AddScoped<IAuthenticationService, AuthenticationService>();
-builder.Services.AddScoped<IDocumentGenerationService, DocumentGenerationService>();
 builder.Services.AddScoped<IEmailService, EmailService>();
 builder.Services.AddScoped<IFileManagementService, FileManagementService>();
 builder.Services.AddScoped<ITabManagementService, TabManagementService>();
 builder.Services.AddScoped<IExcelProcessingService, ExcelProcessingService>();
-builder.Services.AddScoped<ISignatureProcessingService, SignatureProcessingService>();
 builder.Services.AddScoped<IRealTimeService, SignalRService>();
 builder.Services.AddScoped<IDynamicTableService, DynamicTableService>();
 builder.Services.AddScoped<IDynamicLetterGenerationService, DynamicLetterGenerationService>();
@@ -215,9 +272,14 @@ builder.Services.AddScoped<IPasswordPolicyService, PasswordPolicyService>();
 builder.Services.AddScoped<IRoleManagementService, RoleManagementService>();
 builder.Services.AddScoped<IDepartmentAccessService, DepartmentAccessService>();
 
+// Repositories
+builder.Services.AddScoped<IEmailTemplateRepository, EmailTemplateRepository>();
+
 // Background Services
 builder.Services.AddHostedService<EmailStatusPollingService>();
+builder.Services.AddHostedService<SignatureCleanupBackgroundService>();
 Console.WriteLine("🔧 [STARTUP] EmailStatusPollingService registered as background service");
+Console.WriteLine("🔧 [STARTUP] SignatureCleanupBackgroundService registered as background service");
 
 // Database Initialization (Auto-migration and admin user creation)
 
@@ -254,7 +316,19 @@ builder.Services.AddCors(options =>
 {
     options.AddPolicy("AllowFrontend", policy =>
     {
-        policy.WithOrigins("http://localhost:3000", "http://localhost:3001", "http://localhost:5173", "http://127.0.0.1:3000", "http://127.0.0.1:3001", "http://127.0.0.1:5173")
+        policy.WithOrigins(
+            "http://localhost:3000", 
+            "http://localhost:3001", 
+            "http://localhost:5173", 
+            "http://127.0.0.1:3000", 
+            "http://127.0.0.1:3001", 
+            "http://127.0.0.1:5173", 
+            "http://10.128.65.5:80", 
+            "http://10.128.65.5",
+            "http://10.128.65.5:1520",
+            "http://localhost:5000",
+            "http://localhost:5001",
+            "http://localhost:5120")
               .AllowAnyHeader()
               .AllowAnyMethod()
               .AllowCredentials();
@@ -275,7 +349,12 @@ if (app.Environment.IsDevelopment())
     app.UseSwaggerUI();
 }
 
-app.UseHttpsRedirection();
+// Only use HTTPS redirection in production if configured
+// IIS with HTTP binding will fail with UseHttpsRedirection
+// app.UseHttpsRedirection();
+
+// Serve static files from wwwroot
+app.UseStaticFiles();
 
 app.UseCors("AllowFrontend");
 
@@ -289,9 +368,46 @@ app.UseMiddleware<PerformanceMonitoringMiddleware>();
 app.MapControllers();
 app.MapHub<NotificationHub>("/notificationHub");
 
+// SPA fallback routing - serve index.html for any non-API routes
+app.MapFallback(async context =>
+{
+    // Only serve index.html for non-API routes
+    if (!context.Request.Path.StartsWithSegments("/api"))
+    {
+        var indexFilePath = Path.Combine(app.Environment.WebRootPath, "index.html");
+        if (System.IO.File.Exists(indexFilePath))
+        {
+            context.Response.ContentType = "text/html";
+            await context.Response.SendFileAsync(indexFilePath);
+            return;
+        }
+
+        context.Response.StatusCode = 404;
+        await context.Response.WriteAsync("index.html not found");
+        return;
+    }
+    
+    // For API routes that don't exist, return 404
+    context.Response.StatusCode = 404;
+    await context.Response.WriteAsync("API endpoint not found");
+});
+
 // Simple database initialization
 var logger = app.Services.GetRequiredService<ILogger<Program>>();
 var configuration = app.Services.GetRequiredService<IConfiguration>();
+
+// Debug connection string
+var connectionString = configuration.GetConnectionString("DefaultConnection");
+if (string.IsNullOrEmpty(connectionString))
+{
+    logger.LogError("❌ [STARTUP] Connection string 'DefaultConnection' is null or empty!");
+    logger.LogError("❌ [STARTUP] Available connection strings: {ConnectionStrings}", 
+        string.Join(", ", configuration.GetSection("ConnectionStrings").GetChildren().Select(cs => cs.Key)));
+    throw new InvalidOperationException("Connection string 'DefaultConnection' is not configured");
+}
+
+logger.LogInformation("✅ [STARTUP] Using connection string: {ConnectionString}", 
+    connectionString.Replace("Password=CollHireCraft", "Password=***"));
 
 logger.LogInformation("Starting database initialization...");
 
@@ -514,10 +630,18 @@ catch (Exception ex)
 }
 
 Console.WriteLine("🎯 [STARTUP] Starting application server...");
-app.Run();
+
+try
+{
+    app.Run();
+}
+finally
+{
+    Log.CloseAndFlush();
+}
 
 // Helper method to assign permissions to roles
-static async Task AssignPermissionsToRolesAsync(DocHubDbContext context, ILogger logger)
+static async Task AssignPermissionsToRolesAsync(DocHubDbContext context, Microsoft.Extensions.Logging.ILogger logger)
 {
     try
     {

@@ -1,136 +1,68 @@
 using DocHub.Core.Entities;
 using DocHub.Core.Interfaces;
+using DocHub.Core.Interfaces.Repositories;
 using DocHub.Shared.DTOs.Emails;
 using DocHub.Shared.DTOs.Common;
+using DocHub.Infrastructure.Data;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 using System.Text;
+using System.Data.SqlClient;
 
 namespace DocHub.Application.Services;
 
 public class EmailService : IEmailService
 {
-    private readonly IRepository<EmailJob> _emailJobRepository;
-    private readonly IRepository<LetterTypeDefinition> _letterTypeRepository;
-    private readonly IRepository<GeneratedDocument> _documentRepository;
-    private readonly IRepository<TableSchema> _tableSchemaRepository;
+    private readonly IEmailJobRepository _emailJobRepository;
+    private readonly ILetterTypeDefinitionRepository _letterTypeRepository;
+    private readonly IGeneratedDocumentRepository _documentRepository;
+    private readonly ITableSchemaRepository _tableSchemaRepository;
+    private readonly IExcelUploadRepository _excelUploadRepository;
+    private readonly IEmailTemplateRepository _emailTemplateRepository;
     private readonly IFileManagementService _fileManagementService;
     private readonly IRealTimeService _realTimeService;
-    private readonly IDbContext _dbContext;
+    private readonly IDynamicTableService _dynamicTableService;
     private readonly ILogger<EmailService> _logger;
     private readonly ILoggerFactory _loggerFactory;
     private readonly IConfiguration _configuration;
+    private readonly DocHubDbContext _context;
+    private readonly ICacheService _cacheService;
 
     public EmailService(
-        IRepository<EmailJob> emailJobRepository,
-        IRepository<LetterTypeDefinition> letterTypeRepository,
-        IRepository<GeneratedDocument> documentRepository,
-        IRepository<TableSchema> tableSchemaRepository,
+        IEmailJobRepository emailJobRepository,
+        ILetterTypeDefinitionRepository letterTypeRepository,
+        IGeneratedDocumentRepository documentRepository,
+        ITableSchemaRepository tableSchemaRepository,
+        IExcelUploadRepository excelUploadRepository,
+        IEmailTemplateRepository emailTemplateRepository,
         IFileManagementService fileManagementService,
         IRealTimeService realTimeService,
-        IDbContext dbContext,
+        IDynamicTableService dynamicTableService,
         ILogger<EmailService> logger,
         ILoggerFactory loggerFactory,
-        IConfiguration configuration)
+        IConfiguration configuration,
+        DocHubDbContext context,
+        ICacheService cacheService)
     {
         _emailJobRepository = emailJobRepository;
         _letterTypeRepository = letterTypeRepository;
         _documentRepository = documentRepository;
         _tableSchemaRepository = tableSchemaRepository;
+        _excelUploadRepository = excelUploadRepository;
+        _emailTemplateRepository = emailTemplateRepository;
         _fileManagementService = fileManagementService;
         _realTimeService = realTimeService;
-        _dbContext = dbContext;
+        _dynamicTableService = dynamicTableService;
         _logger = logger;
         _loggerFactory = loggerFactory;
         _configuration = configuration;
+        _context = context;
+        _cacheService = cacheService;
     }
 
-    public async Task<EmailJobDto> SendEmailAsync(SendEmailRequest request, string userId)
-    {
-        try
-        {
-            // Validate letter type
-            var letterType = await _letterTypeRepository.GetByIdAsync(request.LetterTypeDefinitionId);
-            if (letterType == null)
-            {
-                throw new ArgumentException("Letter type not found");
-            }
 
-            var excelUpload = await _dbContext.ExcelUploads
-                .Include(e => e.LetterTypeDefinition)
-                .FirstOrDefaultAsync(e => e.Id == request.ExcelUploadId);
-            if (excelUpload == null)
-            {
-                throw new ArgumentException("Excel upload not found");
-            }
-
-            // Process email template if provided
-            string finalSubject = request.Subject;
-            string finalContent = request.Content;
-
-
-            // Create email job
-            var emailJob = new EmailJob
-            {
-                LetterTypeDefinitionId = request.LetterTypeDefinitionId,
-                ExcelUploadId = request.ExcelUploadId,
-                DocumentId = request.DocumentId,
-                Subject = finalSubject,
-                Content = finalContent,
-                Attachments = request.Attachments,
-                Status = "pending",
-                SentBy = Guid.Parse(userId),
-                CreatedAt = DateTime.UtcNow,
-                UpdatedAt = DateTime.UtcNow
-            };
-
-            await _emailJobRepository.AddAsync(emailJob);
-            await _dbContext.SaveChangesAsync();
-
-            // Process email asynchronously
-            _ = Task.Run(async () => await ProcessEmailJobAsync(emailJob.Id));
-
-            return await MapToEmailJobDtoAsync(emailJob);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error sending email");
-            throw;
-        }
-    }
-
-    public async Task<IEnumerable<EmailJobDto>> SendBulkEmailsAsync(SendBulkEmailsRequest request, string userId)
-    {
-        try
-        {
-            var results = new List<EmailJobDto>();
-
-            foreach (var excelUploadId in request.ExcelUploadIds)
-            {
-                var sendRequest = new SendEmailRequest
-                {
-                    LetterTypeDefinitionId = request.LetterTypeDefinitionId,
-                    ExcelUploadId = excelUploadId,
-                    DocumentId = null, // Will be determined per record
-                    Subject = request.Subject,
-                    Content = request.Content,
-                    Attachments = request.Attachments
-                };
-
-                var result = await SendEmailAsync(sendRequest, userId);
-                results.Add(result);
-            }
-
-            return results;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error sending bulk emails");
-            throw;
-        }
-    }
 
     public async Task<IEnumerable<EmailJobDto>> GetEmailsAsync(string userId, bool isAdmin = false)
     {
@@ -243,9 +175,8 @@ public class EmailService : IEmailService
                     // Get data from dynamic table (only if ExcelUpload exists)
                     if (emailJob.ExcelUpload != null)
                     {
-                        var dynamicTableService = new DynamicTableService(_dbContext, _tableSchemaRepository, _loggerFactory.CreateLogger<DynamicTableService>());
                         var tableName = GetTableNameFromExcelUpload(emailJob.ExcelUpload);
-                        var tableData = await dynamicTableService.GetDataFromDynamicTableAsync(tableName, 0, 1);
+                        var tableData = await _dynamicTableService.GetDataFromDynamicTableAsync(tableName, 0, 1);
                     
                     if (tableData.Any())
                     {
@@ -304,9 +235,30 @@ public class EmailService : IEmailService
             {
                 emailJob.Status = "failed";
                 emailJob.ErrorMessage = ex.Message;
-            emailJob.UpdatedAt = DateTime.UtcNow;
-            await _emailJobRepository.UpdateAsync(emailJob);
-            await _dbContext.SaveChangesAsync();
+                emailJob.UpdatedAt = DateTime.UtcNow;
+                await _emailJobRepository.UpdateAsync(emailJob);
+
+                // Send SignalR notification for failed status
+                try
+                {
+                    var employeeInfo = await GetEmployeeInfoAsync(emailJob);
+                    await _realTimeService.NotifyEmailStatusUpdateAsync(emailJob.SentBy.ToString(), new EmailStatusUpdate
+                    {
+                        EmailJobId = emailJob.Id,
+                        Status = "failed",
+                        Timestamp = DateTime.UtcNow,
+                        Reason = ex.Message,
+                        EmployeeName = employeeInfo.Name,
+                        EmployeeEmail = employeeInfo.Email
+                    });
+                    
+                    _logger.LogInformation("✅ [PROCESS_EMAIL] Sent SignalR notification for failed email job {EmailJobId}", emailJob.Id);
+                }
+                catch (Exception signalREx)
+                {
+                    _logger.LogError(signalREx, "❌ [PROCESS_EMAIL] Failed to send SignalR notification for failed email job {EmailJobId}: {Message}", 
+                        emailJob.Id, signalREx.Message);
+                }
             }
         }
     }
@@ -341,14 +293,52 @@ public class EmailService : IEmailService
                     {
                         foreach (var attachmentInfo in attachmentsList)
                         {
+                            byte[]? fileBytes = null;
+                            var fileName = attachmentInfo.GetValueOrDefault("fileName")?.ToString() ?? "attachment";
+                            var mimeType = attachmentInfo.GetValueOrDefault("mimeType")?.ToString() ?? "application/octet-stream";
+                            
+                            // Try to get file by fileId first (preferred method)
                             if (attachmentInfo.TryGetValue("fileId", out var fileIdObj) && 
                                 Guid.TryParse(fileIdObj.ToString(), out var fileId))
                             {
-                                var fileStream = await _fileManagementService.DownloadFileAsync(fileId);
-                                var fileBytes = await ReadStreamAsync(fileStream);
-                                var fileName = attachmentInfo.GetValueOrDefault("fileName")?.ToString() ?? "attachment";
-                                var mimeType = attachmentInfo.GetValueOrDefault("mimeType")?.ToString() ?? "application/octet-stream";
-                                
+                                try
+                                {
+                                    var fileStream = await _fileManagementService.DownloadFileAsync(fileId);
+                                    fileBytes = await ReadStreamAsync(fileStream);
+                                    _logger.LogInformation("Successfully downloaded attachment {FileName} using fileId {FileId}", fileName, fileId);
+                                }
+                                catch (Exception ex)
+                                {
+                                    _logger.LogWarning(ex, "Failed to download file using fileId {FileId} for attachment {FileName}", fileId, fileName);
+                                }
+                            }
+                            
+                            // If fileId method failed, try to get file by fileUrl (fallback)
+                            if (fileBytes == null && attachmentInfo.TryGetValue("fileUrl", out var fileUrlObj))
+                            {
+                                var fileUrl = fileUrlObj.ToString();
+                                if (!string.IsNullOrEmpty(fileUrl) && Uri.TryCreate(fileUrl, UriKind.Absolute, out var uri))
+                                {
+                                    try
+                                    {
+                                        using var httpClient = new HttpClient();
+                                        var httpResponse = await httpClient.GetAsync(uri);
+                                        if (httpResponse.IsSuccessStatusCode)
+                                        {
+                                            fileBytes = await httpResponse.Content.ReadAsByteArrayAsync();
+                                            _logger.LogInformation("Successfully downloaded attachment {FileName} using fileUrl {FileUrl}", fileName, fileUrl);
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _logger.LogWarning(ex, "Failed to download file using fileUrl {FileUrl} for attachment {FileName}", fileUrl, fileName);
+                                    }
+                                }
+                            }
+                            
+                            // If we have file bytes, create the attachment
+                            if (fileBytes != null && fileBytes.Length > 0)
+                            {
                                 var attachment = new SendGrid.Helpers.Mail.Attachment
                                 {
                                     Content = Convert.ToBase64String(fileBytes),
@@ -358,6 +348,11 @@ public class EmailService : IEmailService
                                 };
                                 
                                 attachments.Add(attachment);
+                                _logger.LogInformation("Added attachment {FileName} ({Size} bytes) to email", fileName, fileBytes.Length);
+                            }
+                            else
+                            {
+                                _logger.LogWarning("Could not retrieve file data for attachment {FileName}", fileName);
                             }
                         }
                     }
@@ -396,7 +391,6 @@ public class EmailService : IEmailService
                 emailJob.UpdatedAt = DateTime.UtcNow;
                 
                 await _emailJobRepository.UpdateAsync(emailJob);
-                await _dbContext.SaveChangesAsync();
 
                 _logger.LogInformation("Email sent successfully to {Email} with message ID {MessageId}", 
                     toEmail, emailJob.SendGridMessageId);
@@ -427,7 +421,6 @@ public class EmailService : IEmailService
             emailJob.UpdatedAt = DateTime.UtcNow;
             
             await _emailJobRepository.UpdateAsync(emailJob);
-            await _dbContext.SaveChangesAsync();
 
             // Send failure notification
             var employeeInfo = await GetEmployeeInfoAsync(emailJob);
@@ -529,7 +522,29 @@ public class EmailService : IEmailService
 
         emailJob.UpdatedAt = DateTime.UtcNow;
         await _emailJobRepository.UpdateAsync(emailJob);
-        await _dbContext.SaveChangesAsync();
+
+        // Send SignalR notification for real-time status updates
+        try
+        {
+            var employeeInfo = await GetEmployeeInfoAsync(emailJob);
+            await _realTimeService.NotifyEmailStatusUpdateAsync(emailJob.SentBy.ToString(), new EmailStatusUpdate
+            {
+                EmailJobId = emailJob.Id,
+                Status = emailJob.Status,
+                Timestamp = DateTime.UtcNow,
+                SendGridMessageId = emailJob.SendGridMessageId,
+                EmployeeName = employeeInfo.Name,
+                EmployeeEmail = employeeInfo.Email
+            });
+            
+            _logger.LogInformation("✅ [WEBHOOK_STATUS] Sent SignalR notification for email job {EmailJobId} status update to {Status}", 
+                emailJob.Id, emailJob.Status);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [WEBHOOK_STATUS] Failed to send SignalR notification for email job {EmailJobId}: {Message}", 
+                emailJob.Id, ex.Message);
+        }
     }
 
     private async Task<IEnumerable<EmailJobDto>> MapEmailJobsToDtoBatchAsync(IEnumerable<EmailJob> emailJobs)
@@ -539,12 +554,12 @@ public class EmailService : IEmailService
             _logger.LogInformation("🔄 [EMAIL-MAPPING] Starting batch mapping for {Count} email jobs", emailJobs.Count());
             
             var result = new List<EmailJobDto>();
-            var dynamicTableService = new DynamicTableService(_dbContext, _tableSchemaRepository, _loggerFactory.CreateLogger<DynamicTableService>());
+            // Use the injected dynamic table service instead of creating a new one
             
             // Group email jobs by ExcelUploadId to batch dynamic table queries
             var jobsByExcelUpload = emailJobs
                 .Where(job => job.ExcelUploadId.HasValue)
-                .GroupBy(job => job.ExcelUploadId.Value)
+                .GroupBy(job => job.ExcelUploadId!.Value)
                 .ToDictionary(g => g.Key, g => g.ToList());
 
             _logger.LogInformation("📊 [EMAIL-MAPPING] Grouped into {GroupCount} Excel upload groups", jobsByExcelUpload.Count);
@@ -577,6 +592,8 @@ public class EmailService : IEmailService
                         UpdatedAt = emailJob.UpdatedAt,
                         RecipientEmail = emailJob.RecipientEmail,
                         RecipientName = emailJob.RecipientName,
+                        SignatureId = emailJob.SignatureId,
+                        SignatureName = emailJob.SignatureName,
                         UnsubscribedAt = emailJob.UnsubscribedAt,
                         BouncedAt = emailJob.BouncedAt,
                         DroppedAt = emailJob.DroppedAt,
@@ -595,7 +612,7 @@ public class EmailService : IEmailService
                             if (!dynamicTableDataCache.TryGetValue(emailJob.ExcelUploadId.Value, out var tableData))
                             {
                                 var tableName = GetTableNameFromExcelUpload(emailJob.ExcelUpload);
-                                tableData = await dynamicTableService.GetDataFromDynamicTableAsync(tableName, 0, 1);
+                                tableData = await _dynamicTableService.GetDataFromDynamicTableAsync(tableName, 0, 1);
                                 dynamicTableDataCache[emailJob.ExcelUploadId.Value] = tableData;
                             }
 
@@ -713,6 +730,108 @@ public class EmailService : IEmailService
         }
     }
 
+    private EmailJobSummaryDto MapToEmailJobSummaryDto(EmailJob emailJob)
+    {
+        // Parse attachments to get count
+        var attachmentCount = 0;
+        var hasAttachments = false;
+        if (!string.IsNullOrEmpty(emailJob.Attachments))
+        {
+            try
+            {
+                var attachments = JsonSerializer.Deserialize<List<object>>(emailJob.Attachments);
+                attachmentCount = attachments?.Count ?? 0;
+                hasAttachments = attachmentCount > 0;
+            }
+            catch
+            {
+                // Ignore parsing errors
+            }
+        }
+
+        // Create content preview (first 200 characters, strip HTML)
+        var contentPreview = string.Empty;
+        if (!string.IsNullOrEmpty(emailJob.Content))
+        {
+            // Strip HTML tags for preview
+            contentPreview = System.Text.RegularExpressions.Regex.Replace(emailJob.Content, "<.*?>", string.Empty);
+            contentPreview = contentPreview.Length > 200 ? contentPreview.Substring(0, 200) + "..." : contentPreview;
+        }
+
+        // Parse attachment details
+        var attachmentDetails = new List<AttachmentDetail>();
+        if (!string.IsNullOrEmpty(emailJob.Attachments))
+        {
+            try
+            {
+                var attachments = JsonSerializer.Deserialize<List<object>>(emailJob.Attachments);
+                if (attachments != null)
+                {
+                    foreach (var attachment in attachments)
+                    {
+                        if (attachment is JsonElement element)
+                        {
+                            attachmentDetails.Add(new AttachmentDetail
+                            {
+                                FileName = element.TryGetProperty("fileName", out var fileName) ? fileName.GetString() ?? string.Empty : string.Empty,
+                                MimeType = element.TryGetProperty("mimeType", out var mimeType) ? mimeType.GetString() ?? string.Empty : string.Empty,
+                                Size = element.TryGetProperty("size", out var size) ? size.GetInt64() : 0
+                            });
+                        }
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore parsing errors
+            }
+        }
+
+        return new EmailJobSummaryDto
+        {
+            Id = emailJob.Id,
+            LetterTypeDefinitionId = emailJob.LetterTypeDefinitionId,
+            LetterTypeName = emailJob.LetterTypeDefinition?.DisplayName ?? string.Empty,
+            ExcelUploadId = emailJob.ExcelUploadId,
+            DocumentId = emailJob.DocumentId,
+            DocumentName = emailJob.Document?.Template?.Name ?? string.Empty,
+            TemplateId = emailJob.Document?.TemplateId,
+            TemplateName = emailJob.Document?.Template?.Name ?? string.Empty,
+            SignatureId = emailJob.SignatureId,
+            SignatureName = emailJob.SignatureName ?? emailJob.Signature?.Name ?? string.Empty,
+            Subject = emailJob.Subject,
+            ContentPreview = contentPreview,
+            HasAttachments = hasAttachments,
+            AttachmentCount = attachmentCount,
+            AttachmentDetails = attachmentDetails,
+            Status = emailJob.Status,
+            ErrorMessage = emailJob.ErrorMessage,
+            SendGridMessageId = emailJob.SendGridMessageId,
+            SentBy = emailJob.SentBy,
+            SentByName = $"{emailJob.SentByUser?.FirstName} {emailJob.SentByUser?.LastName}".Trim(),
+            SentAt = emailJob.SentAt,
+            CreatedAt = emailJob.CreatedAt,
+            UpdatedAt = emailJob.UpdatedAt,
+            EmployeeId = string.Empty, // Not needed for summary
+            EmployeeName = emailJob.RecipientName ?? string.Empty,
+            EmployeeEmail = emailJob.RecipientEmail ?? string.Empty,
+            RecipientEmail = emailJob.RecipientEmail,
+            RecipientName = emailJob.RecipientName,
+            UnsubscribedAt = emailJob.UnsubscribedAt,
+            BouncedAt = emailJob.BouncedAt,
+            DroppedAt = emailJob.DroppedAt,
+            DeliveredAt = emailJob.DeliveredAt,
+            OpenedAt = emailJob.OpenedAt,
+            ClickedAt = emailJob.ClickedAt,
+            ProcessedAt = emailJob.ProcessedAt,
+            TrackingId = emailJob.TrackingId,
+            RetryCount = emailJob.RetryCount,
+            LastRetryAt = emailJob.LastRetryAt,
+            BounceReason = emailJob.BounceReason,
+            DropReason = emailJob.DropReason
+        };
+    }
+
     private async Task<EmailJobDto> MapToEmailJobDtoAsync(EmailJob emailJob)
     {
         // Extract employee information from dynamic table
@@ -724,9 +843,9 @@ public class EmailService : IEmailService
         {
             if (emailJob.ExcelUpload != null)
             {
-                var dynamicTableService = new DynamicTableService(_dbContext, _tableSchemaRepository, _loggerFactory.CreateLogger<DynamicTableService>());
+                // Use the injected dynamic table service instead of creating a new one
                 var tableName = GetTableNameFromExcelUpload(emailJob.ExcelUpload);
-                var tableData = await dynamicTableService.GetDataFromDynamicTableAsync(tableName, 0, 1);
+                var tableData = await _dynamicTableService.GetDataFromDynamicTableAsync(tableName, 0, 1);
             
             if (tableData.Any())
             {
@@ -868,80 +987,114 @@ public class EmailService : IEmailService
 
 
     // Additional interface methods
-    public async Task<EmailJobDto> GetEmailStatusAsync(Guid emailJobId)
+
+    public async Task<IEnumerable<EmailJobDto>> GetEmailJobsAsync(GetEmailJobsRequest request, string userId, CancellationToken cancellationToken = default)
     {
         try
         {
-            var emailJob = await _emailJobRepository.GetByIdAsync(emailJobId);
-            if (emailJob == null)
+            _logger.LogInformation("📧 [EMAIL-JOBS] Getting email jobs for user {UserId} with page {Page}, pageSize {PageSize}", userId, request.Page, request.PageSize);
+            
+            // Validate user ID
+            if (!Guid.TryParse(userId, out var userGuid))
             {
-                throw new ArgumentException("Email job not found");
+                _logger.LogWarning("⚠️ [EMAIL-JOBS] Invalid user ID format: {UserId}", userId);
+                return new List<EmailJobDto>();
+            }
+            
+            // Limit the page size to prevent large queries and timeouts (stricter cap)
+            var pageSize = Math.Min(request.PageSize, 20);
+            var skip = (request.Page - 1) * pageSize;
+
+            // Create cache key based on request parameters and user ID
+            var cacheKey = $"email_jobs:{userId}:{request.Page}:{pageSize}:{request.Status}:{request.FromDate?.ToString("yyyy-MM-dd")}:{request.ToDate?.ToString("yyyy-MM-dd")}";
+            
+            // Try to get from cache first
+            var cachedResult = await _cacheService.GetAsync<IEnumerable<EmailJobDto>>(cacheKey);
+            if (cachedResult != null)
+            {
+                _logger.LogDebug("📦 [EMAIL-JOBS] Cache hit for key: {CacheKey}", cacheKey);
+                return cachedResult;
             }
 
-            return await MapToEmailJobDtoAsync(emailJob);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting email status");
-            throw;
-        }
-    }
+            _logger.LogDebug("📦 [EMAIL-JOBS] Cache miss for key: {CacheKey}", cacheKey);
 
-    public async Task<IEnumerable<EmailJobDto>> GetEmailJobsAsync(GetEmailJobsRequest request, string userId)
-    {
-        try
-        {
-            _logger.LogInformation("📧 [EMAIL-JOBS] Getting email jobs with page {Page}, pageSize {PageSize}", request.Page, request.PageSize);
+            // Determine admin role from database
+            var isAdmin = await _context.UserRoles
+                .Include(ur => ur.Role)
+                .AnyAsync(ur => ur.UserId == userGuid && ur.Role.Name == "Admin", cancellationToken);
+
+            // CRITICAL: Filter by user ID first to prevent querying all records (skip for admins)
+            var emailJobsQuery = _emailJobRepository.GetQueryable().AsQueryable();
+            if (!isAdmin)
+            {
+                emailJobsQuery = emailJobsQuery.Where(ej => ej.SentBy == userGuid);
+            }
             
-            var query = _dbContext.EmailJobs.AsQueryable();
-            
+            // Apply additional filters at database level for better performance
             if (!string.IsNullOrEmpty(request.Status))
             {
-                query = query.Where(e => e.Status == request.Status);
+                emailJobsQuery = emailJobsQuery.Where(e => e.Status == request.Status);
             }
             
             if (request.FromDate.HasValue)
             {
-                query = query.Where(e => e.CreatedAt >= request.FromDate.Value);
+                emailJobsQuery = emailJobsQuery.Where(e => e.CreatedAt >= request.FromDate.Value);
             }
             
             if (request.ToDate.HasValue)
             {
-                query = query.Where(e => e.CreatedAt <= request.ToDate.Value);
+                emailJobsQuery = emailJobsQuery.Where(e => e.CreatedAt <= request.ToDate.Value);
             }
 
-            // Limit the page size to prevent large queries
-            var pageSize = Math.Min(request.PageSize, 100);
-            var skip = (request.Page - 1) * pageSize;
-
-            _logger.LogInformation("📊 [EMAIL-JOBS] Querying {PageSize} records starting from {Skip}", pageSize, skip);
-
-            var emailJobs = await query
+            // Apply pagination and ordering with optimized query - single projection to DTO, minimal fields
+            var result = await emailJobsQuery
+                .OrderByDescending(ej => ej.CreatedAt)
                 .Skip(skip)
                 .Take(pageSize)
-                .Include(e => e.LetterTypeDefinition)
-                .Include(e => e.ExcelUpload)
-                .Include(e => e.Document)
-                .Include(e => e.SentByUser)
-                .OrderByDescending(e => e.CreatedAt)
-                .ToListAsync();
+                .Select(ej => new EmailJobDto
+                {
+                    Id = ej.Id,
+                    LetterTypeDefinitionId = ej.LetterTypeDefinitionId,
+                    LetterTypeName = "", // defer name lookup to a separate lightweight call if needed
+                    ExcelUploadId = ej.ExcelUploadId,
+                    DocumentId = ej.DocumentId,
+                    DocumentName = "Generated Document",
+                    Subject = ej.Subject,
+                    Content = "",
+                    Attachments = ej.Attachments,
+                    Status = ej.Status,
+                    ErrorMessage = ej.ErrorMessage,
+                    SendGridMessageId = ej.SendGridMessageId,
+                    SentBy = ej.SentBy,
+                    SentByName = "",
+                    SentAt = ej.SentAt,
+                    CreatedAt = ej.CreatedAt,
+                    UpdatedAt = ej.UpdatedAt,
+                    EmployeeId = ej.ExcelUploadId.HasValue ? ej.ExcelUploadId.ToString()! : "",
+                    EmployeeName = ej.RecipientName ?? "",
+                    EmployeeEmail = ej.RecipientEmail ?? "",
+                    RecipientEmail = ej.RecipientEmail,
+                    RecipientName = ej.RecipientName,
+                    TrackingId = ej.TrackingId,
+                    RetryCount = ej.RetryCount,
+                    SignatureId = ej.SignatureId,
+                    SignatureName = ej.SignatureName
+                })
+                .AsNoTracking()
+                .ToListAsync(cancellationToken);
 
-            _logger.LogInformation("✅ [EMAIL-JOBS] Retrieved {Count} email jobs from database", emailJobs.Count);
-
-            // Optimize mapping by batching dynamic table queries with timeout
-            var result = await ExecuteWithTimeoutAsync(
-                () => MapEmailJobsToDtoBatchAsync(emailJobs),
-                TimeSpan.FromSeconds(25), // 25 second timeout
-                "Email jobs mapping"
-            );
-
-            _logger.LogInformation("✅ [EMAIL-JOBS] Successfully mapped {Count} email jobs to DTOs", result.Count());
+            _logger.LogInformation("✅ [EMAIL-JOBS] Retrieved {Count} email jobs (DTO) for user {UserId}", result.Count, userId);
+            
+            // Cache the result for 5 minutes
+            await _cacheService.SetAsync(cacheKey, result, TimeSpan.FromMinutes(5));
+            
             return result;
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "❌ [EMAIL-JOBS] Error getting email jobs");
-            throw;
+            _logger.LogError(ex, "❌ [EMAIL-JOBS] Error getting email jobs for user {UserId}", userId);
+            // Return empty list instead of throwing to prevent frontend crashes
+            return new List<EmailJobDto>();
         }
     }
 
@@ -976,110 +1129,11 @@ public class EmailService : IEmailService
         }
     }
 
-    public async Task<bool> ValidateEmailAddressAsync(string email)
-    {
-        try
-        {
-            _logger.LogDebug("📧 [EMAIL_VALIDATE] Validating email address: {Email}", email);
-            
-            if (string.IsNullOrEmpty(email))
-            {
-                _logger.LogDebug("❌ [EMAIL_VALIDATE] Email is null or empty");
-                return await Task.FromResult(false);
-            }
 
-            var emailRegex = new System.Text.RegularExpressions.Regex(@"^[^@\s]+@[^@\s]+\.[^@\s]+$");
-            var isValid = emailRegex.IsMatch(email);
-            
-            _logger.LogDebug("✅ [EMAIL_VALIDATE] Email validation result: {IsValid}", isValid);
-            return await Task.FromResult(isValid);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "❌ [EMAIL_VALIDATE] Error validating email address");
-            return await Task.FromResult(false);
-        }
-    }
-
-    public async Task ProcessSendGridWebhookAsync(WebhookEvent webhookEvent)
-    {
-        try
-        {
-            // Parse the payload to extract email job information
-            var payload = JsonSerializer.Deserialize<Dictionary<string, object>>(webhookEvent.Payload);
-            if (payload == null || !payload.TryGetValue("email_job_id", out var emailJobIdObj))
-                return;
-
-            var emailJobId = Guid.Parse(emailJobIdObj.ToString()!);
-            var emailJob = await _emailJobRepository.GetByIdAsync(emailJobId);
-            
-            if (emailJob == null)
-            {
-                _logger.LogWarning("Email job {EmailJobId} not found for webhook event", emailJobId);
-                return;
-            }
-
-            await UpdateEmailStatusFromWebhookAsync(emailJob, webhookEvent.EventType, payload);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error processing SendGrid webhook");
-            throw;
-        }
-    }
-
-    public async Task UpdateEmailStatusAsync(EmailStatusUpdate statusUpdate)
-    {
-        try
-        {
-            var emailJob = await _emailJobRepository.GetByIdAsync(statusUpdate.EmailJobId);
-            if (emailJob == null)
-            {
-                throw new ArgumentException("Email job not found");
-            }
-
-            emailJob.Status = statusUpdate.Status;
-            emailJob.UpdatedAt = DateTime.UtcNow;
-
-            switch (statusUpdate.Status.ToLowerInvariant())
-            {
-                case "sent":
-                    emailJob.SentAt = statusUpdate.Timestamp;
-                    break;
-                case "delivered":
-                    emailJob.DeliveredAt = statusUpdate.Timestamp;
-                    break;
-                case "opened":
-                    emailJob.OpenedAt = statusUpdate.Timestamp;
-                    break;
-                case "clicked":
-                    emailJob.ClickedAt = statusUpdate.Timestamp;
-                    break;
-                case "bounced":
-                    emailJob.BouncedAt = statusUpdate.Timestamp;
-                    break;
-                case "dropped":
-                    emailJob.DroppedAt = statusUpdate.Timestamp;
-                    break;
-            }
-
-            if (!string.IsNullOrEmpty(statusUpdate.Reason))
-            {
-                emailJob.ErrorMessage = statusUpdate.Reason;
-            }
-
-            await _emailJobRepository.UpdateAsync(emailJob);
-            await _dbContext.SaveChangesAsync();
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error updating email status");
-            throw;
-        }
-    }
 
     public async Task ProcessEmailEventAsync(string eventType, object eventData)
     {
+        _logger.LogInformation("📨 [EMAIL-SERVICE] Processing email event: {EventType}", eventType);
         try
         {
             _logger.LogInformation("Processing email event: {EventType}", eventType);
@@ -1127,118 +1181,7 @@ public class EmailService : IEmailService
         }
     }
 
-    public async Task<Dictionary<string, object>> GetEmailAnalyticsAsync(Guid? letterTypeId = null, DateTime? startDate = null, DateTime? endDate = null)
-    {
-        try
-        {
-            var query = _dbContext.EmailJobs.AsQueryable();
-            
-            if (letterTypeId.HasValue)
-            {
-                query = query.Where(e => e.LetterTypeDefinitionId == letterTypeId.Value);
-            }
-            
-            if (startDate.HasValue)
-            {
-                query = query.Where(e => e.CreatedAt >= startDate.Value);
-            }
-            
-            if (endDate.HasValue)
-            {
-                query = query.Where(e => e.CreatedAt <= endDate.Value);
-            }
 
-            var totalEmails = await query.CountAsync();
-            var sentEmails = await query.CountAsync(e => e.Status == "sent");
-            var deliveredEmails = await query.CountAsync(e => e.Status == "delivered");
-            var openedEmails = await query.CountAsync(e => e.Status == "opened");
-            var clickedEmails = await query.CountAsync(e => e.Status == "clicked");
-            var bouncedEmails = await query.CountAsync(e => e.Status == "bounced");
-            var failedEmails = await query.CountAsync(e => e.Status == "failed" || e.Status == "dropped");
-
-            return new Dictionary<string, object>
-            {
-                ["TotalEmails"] = totalEmails,
-                ["SentEmails"] = sentEmails,
-                ["DeliveredEmails"] = deliveredEmails,
-                ["OpenedEmails"] = openedEmails,
-                ["ClickedEmails"] = clickedEmails,
-                ["BouncedEmails"] = bouncedEmails,
-                ["FailedEmails"] = failedEmails,
-                ["DeliveryRate"] = totalEmails > 0 ? (double)deliveredEmails / totalEmails * 100 : 0,
-                ["OpenRate"] = deliveredEmails > 0 ? (double)openedEmails / deliveredEmails * 100 : 0,
-                ["ClickRate"] = deliveredEmails > 0 ? (double)clickedEmails / deliveredEmails * 100 : 0
-            };
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting email analytics");
-            throw;
-        }
-    }
-
-    public async Task<IEnumerable<EmailJobDto>> GetFailedEmailsAsync(int page = 1, int pageSize = 10)
-    {
-        try
-        {
-            var failedJobs = await _dbContext.EmailJobs
-                .Where(e => e.Status == "failed" || e.Status == "bounced" || e.Status == "dropped")
-                .Skip((page - 1) * pageSize)
-                .Take(pageSize)
-                .Include(e => e.LetterTypeDefinition)
-                .Include(e => e.ExcelUpload)
-                .Include(e => e.Document)
-                .Include(e => e.SentByUser)
-                .ToListAsync();
-
-            var result = new List<EmailJobDto>();
-            foreach (var job in failedJobs)
-            {
-                result.Add(await MapToEmailJobDtoAsync(job));
-            }
-            return result;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting failed emails");
-            throw;
-        }
-    }
-
-    public async Task<bool> RetryFailedEmailAsync(Guid emailJobId, string userId)
-    {
-        try
-        {
-            var emailJob = await _emailJobRepository.GetByIdAsync(emailJobId);
-            if (emailJob == null)
-            {
-                throw new ArgumentException("Email job not found");
-            }
-
-            if (emailJob.Status != "failed" && emailJob.Status != "bounced" && emailJob.Status != "dropped")
-            {
-                throw new InvalidOperationException("Email job is not in a failed state");
-            }
-
-            // Reset status and retry
-            emailJob.Status = "pending";
-            emailJob.ErrorMessage = null;
-            emailJob.UpdatedAt = DateTime.UtcNow;
-
-            await _emailJobRepository.UpdateAsync(emailJob);
-            await _dbContext.SaveChangesAsync();
-
-            // Process email asynchronously
-            _ = Task.Run(async () => await ProcessEmailJobAsync(emailJobId));
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error retrying failed email");
-            throw;
-        }
-    }
 
     public async Task PollEmailStatusesAsync()
     {
@@ -1249,14 +1192,16 @@ public class EmailService : IEmailService
             // Get emails that are sent but not yet delivered, opened, clicked, bounced, or dropped
             // Also include emails that are pending but have been sent for more than 30 seconds (in case status update failed)
             var thirtySecondsAgo = DateTime.UtcNow.AddSeconds(-30);
-            var emailsToCheck = await _dbContext.EmailJobs
+            // Use repository method - this should be optimized with a specific repository method
+            var allEmailJobs = await _emailJobRepository.GetIncludingAsync();
+            var emailsToCheck = allEmailJobs
                 .Where(e => (e.Status == "sent" || (e.Status == "pending" && e.SentAt.HasValue && e.SentAt.Value < thirtySecondsAgo)) && 
                            e.SendGridMessageId != null && 
                            e.DeliveredAt == null && 
                            e.BouncedAt == null && 
                            e.DroppedAt == null)
                 .Take(50) // Limit to 50 emails per polling cycle
-                .ToListAsync();
+                .ToList();
 
             _logger.LogDebug("📊 [EMAIL_POLLING] Found {Count} emails to check for status updates", emailsToCheck.Count);
 
@@ -1517,8 +1462,9 @@ public class EmailService : IEmailService
             _logger.LogDebug("📊 [EMPLOYEE_INFO] Looking up Excel upload {ExcelUploadId} for email job {EmailJobId}", 
                 emailJob.ExcelUploadId, emailJob.Id);
             
-            var excelUpload = await _dbContext.ExcelUploads
-                .FirstOrDefaultAsync(e => e.Id == emailJob.ExcelUploadId);
+            var excelUpload = emailJob.ExcelUploadId.HasValue
+                ? await _excelUploadRepository.GetByIdAsync(emailJob.ExcelUploadId.Value)
+                : null;
 
             if (excelUpload?.ParsedData == null)
             {
@@ -1605,14 +1551,12 @@ public class EmailService : IEmailService
         }
     }
 
-    public async Task<PaginatedResponse<EmailJobDto>> GetEmailHistoryAsync(string tabId, GetEmailHistoryRequest request)
+    public async Task<PaginatedResponse<EmailJobSummaryDto>> GetEmailHistoryAsync(string tabId, GetEmailHistoryRequest request)
     {
         try
         {
-            var query = _dbContext.EmailJobs
-                .Include(ej => ej.LetterTypeDefinition)
-                .Include(ej => ej.SentByUser)
-                .AsQueryable();
+            // Get the base queryable from the repository
+            var query = _emailJobRepository.GetQueryable();
 
             // Filter by tab/letter type
             if (Guid.TryParse(tabId, out var letterTypeId))
@@ -1657,17 +1601,22 @@ public class EmailService : IEmailService
 
             var totalCount = await query.CountAsync();
             var emailJobs = await query
+                .Include(ej => ej.SentByUser)
+                .Include(ej => ej.LetterTypeDefinition)
+                .Include(ej => ej.ExcelUpload)
+                .Include(ej => ej.Document)
+                .Include(ej => ej.Signature)
                 .Skip((request.Page - 1) * request.PageSize)
                 .Take(request.PageSize)
                 .ToListAsync();
 
-            var emails = new List<EmailJobDto>();
+            var emails = new List<EmailJobSummaryDto>();
             foreach (var job in emailJobs)
             {
-                emails.Add(await MapToEmailJobDtoAsync(job));
+                emails.Add(MapToEmailJobSummaryDto(job));
             }
 
-            return new PaginatedResponse<EmailJobDto>
+            return new PaginatedResponse<EmailJobSummaryDto>
             {
                 Items = emails,
                 TotalCount = totalCount,
@@ -1683,11 +1632,25 @@ public class EmailService : IEmailService
         }
     }
 
+    public async Task<string?> GetEmailContentAsync(Guid emailJobId)
+    {
+        try
+        {
+            var emailJob = await _emailJobRepository.GetByIdAsync(emailJobId);
+            return emailJob?.Content;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting email content for job: {EmailJobId}", emailJobId);
+            throw;
+        }
+    }
+
     public async Task<EmailStatsDto> GetEmailStatsAsync(string tabId)
     {
         try
         {
-            var query = _dbContext.EmailJobs.AsQueryable();
+            var query = _emailJobRepository.GetIncludingAsync().Result.AsQueryable();
 
             // Filter by tab/letter type
             if (Guid.TryParse(tabId, out var letterTypeId))
@@ -1769,7 +1732,7 @@ public class EmailService : IEmailService
     {
         try
         {
-            var query = _dbContext.EmailJobs.AsQueryable();
+            var query = _emailJobRepository.GetIncludingAsync().Result.AsQueryable();
 
             // Filter by tab/letter type
             if (Guid.TryParse(tabId, out var letterTypeId))
@@ -1899,21 +1862,6 @@ public class EmailService : IEmailService
         }
     }
 
-    public async Task<object> GetAnalyticsAsync(string tabId, string timeRange, string metric)
-    {
-        try
-        {
-            // This would be implemented based on specific analytics requirements
-            // For now, return basic analytics
-            var insights = await GetInsightsAsync(tabId, timeRange);
-            return insights;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting analytics for tab: {TabId}", tabId);
-            throw;
-        }
-    }
 
     private async Task<T> ExecuteWithTimeoutAsync<T>(Func<Task<T>> operation, TimeSpan timeout, string operationName)
     {
@@ -1938,5 +1886,299 @@ public class EmailService : IEmailService
             _logger.LogError(ex, "❌ [TIMEOUT-WRAPPER] Error in {OperationName}: {Message}", operationName, ex.Message);
             throw;
         }
+    }
+
+    public async Task<object> GetTabInsightsAsync(string tabId)
+    {
+        try
+        {
+            if (!Guid.TryParse(tabId, out var tabGuid))
+            {
+                throw new ArgumentException("Invalid tab ID");
+            }
+
+            // Total employees - get actual count from dynamic table data
+            int totalEmployees = 0;
+            try
+            {
+                // First try to get from dynamic table (Excel data)
+                var tableSchema = await _dynamicTableService.GetTableSchemaByLetterTypeAsync(tabGuid);
+                if (tableSchema != null && !string.IsNullOrEmpty(tableSchema.TableName))
+                {
+                    try
+                    {
+                        var connectionString = _configuration.GetConnectionString("DefaultConnection");
+                        using var connection = new SqlConnection(connectionString);
+                        await connection.OpenAsync();
+                        
+                        // Use a more efficient query with timeout
+                        var countQuery = $"SELECT COUNT_BIG(*) FROM [{tableSchema.TableName}] WITH (NOLOCK)";
+                        using var command = new SqlCommand(countQuery, connection);
+                        command.CommandTimeout = 10; // 10 second timeout
+                        var result = await command.ExecuteScalarAsync();
+                        totalEmployees = result != null ? (int)(long)result : 0;
+                        
+                        _logger.LogInformation("[INSIGHTS] Found {TotalEmployees} employees in dynamic table for tab {TabId}", totalEmployees, tabId);
+                    }
+                    catch (Exception sqlEx)
+                    {
+                        _logger.LogWarning(sqlEx, "[INSIGHTS] SQL query failed for tab {TabId}, falling back to email job count", tabId);
+                        // Fall back to email job count if SQL fails
+                var emailJobs = await _emailJobRepository.GetByLetterTypeDefinitionIdAsync(tabGuid);
+                totalEmployees = emailJobs
+                    .Select(e => e.RecipientEmail)
+                    .Distinct()
+                    .Count();
+                    }
+                }
+                else
+                {
+                    // Fallback to email job count if no dynamic table exists
+                    var emailJobs = await _emailJobRepository.GetByLetterTypeDefinitionIdAsync(tabGuid);
+                    totalEmployees = emailJobs
+                        .Select(e => e.RecipientEmail)
+                        .Distinct()
+                        .Count();
+                    
+                    _logger.LogInformation("[INSIGHTS] No dynamic table found, using email job count: {TotalEmployees} for tab {TabId}", totalEmployees, tabId);
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "[INSIGHTS] Failed to get total employees for tab {TabId}", tabId);
+                totalEmployees = 0;
+            }
+
+            // Email jobs for this tab - use efficient queries instead of loading all data
+            var totalMailSent = await _emailJobRepository.GetSentEmailsByTabAsync(tabGuid);
+            
+            var pending = await _emailJobRepository.GetPendingEmailsByTabAsync(tabGuid);
+            
+            var notDelivered = await _emailJobRepository.GetFailedEmailsByTabAsync(tabGuid);
+
+            return new { totalEmployees, totalMailSent, pending, notDelivered };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "[INSIGHTS] Error computing insights for tab {TabId}", tabId);
+            throw;
+        }
+    }
+
+    public async Task<EmailTemplateDto?> GetEmailTemplateAsync(string tabId)
+    {
+        try
+        {
+            if (!Guid.TryParse(tabId, out var tabIdGuid))
+            {
+                throw new ArgumentException("Invalid tab ID");
+            }
+
+            var templates = await _emailTemplateRepository.GetAllAsync();
+            var emailTemplate = templates.FirstOrDefault(et => et.LetterTypeDefinitionId == tabIdGuid);
+
+            if (emailTemplate == null)
+            {
+                return null;
+            }
+
+            return new EmailTemplateDto
+            {
+                Id = emailTemplate.Id,
+                LetterTypeDefinitionId = emailTemplate.LetterTypeDefinitionId,
+                TabId = emailTemplate.TabId ?? string.Empty,
+                Subject = emailTemplate.Subject,
+                Content = emailTemplate.Content,
+                CreatedAt = emailTemplate.CreatedAt,
+                UpdatedAt = emailTemplate.UpdatedAt,
+                CreatedBy = emailTemplate.CreatedBy.ToString()
+            };
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error getting email template for tab: {TabId}", tabId);
+            throw;
+        }
+    }
+
+    public async Task<EmailTemplateDto> SaveEmailTemplateAsync(string tabId, SaveEmailTemplateRequest request, string userId)
+    {
+        try
+        {
+            if (!Guid.TryParse(tabId, out var tabIdGuid))
+            {
+                throw new ArgumentException("Invalid tab ID");
+            }
+
+            var userIdGuid = Guid.Parse(userId);
+
+            var templates = await _emailTemplateRepository.GetAllAsync();
+            var existingTemplate = templates.FirstOrDefault(et => et.LetterTypeDefinitionId == tabIdGuid);
+
+            if (existingTemplate != null)
+            {
+                // Update existing template
+                existingTemplate.Subject = request.Subject;
+                existingTemplate.Content = request.Content;
+                existingTemplate.UpdatedAt = DateTime.UtcNow;
+                
+                await _emailTemplateRepository.UpdateAsync(existingTemplate);
+                await _context.SaveChangesAsync();
+
+                var dto = new EmailTemplateDto
+                {
+                    Id = existingTemplate.Id,
+                    LetterTypeDefinitionId = existingTemplate.LetterTypeDefinitionId,
+                    TabId = existingTemplate.TabId ?? string.Empty,
+                    Subject = existingTemplate.Subject,
+                    Content = existingTemplate.Content,
+                    CreatedAt = existingTemplate.CreatedAt,
+                    UpdatedAt = existingTemplate.UpdatedAt,
+                    CreatedBy = existingTemplate.CreatedBy.ToString()
+                };
+
+                return dto;
+            }
+            else
+            {
+                // Create new template
+                var newTemplate = new EmailTemplate
+                {
+                    Id = Guid.NewGuid(),
+                    LetterTypeDefinitionId = tabIdGuid,
+                    TabId = tabId, // Set the TabId field as well
+                    Subject = request.Subject,
+                    Content = request.Content,
+                    CreatedAt = DateTime.UtcNow,
+                    UpdatedAt = DateTime.UtcNow,
+                    CreatedBy = userIdGuid
+                };
+
+                await _emailTemplateRepository.AddAsync(newTemplate);
+                await _context.SaveChangesAsync();
+
+                var dto = new EmailTemplateDto
+                {
+                    Id = newTemplate.Id,
+                    LetterTypeDefinitionId = newTemplate.LetterTypeDefinitionId,
+                    TabId = newTemplate.TabId ?? string.Empty,
+                    Subject = newTemplate.Subject,
+                    Content = newTemplate.Content,
+                    CreatedAt = newTemplate.CreatedAt,
+                    UpdatedAt = newTemplate.UpdatedAt,
+                    CreatedBy = newTemplate.CreatedBy.ToString()
+                };
+
+                return dto;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error saving email template for tab: {TabId}", tabId);
+            throw;
+        }
+    }
+
+    public async Task<EmailJobDto> UpdateEmailJobStatusAsync(Guid emailJobId, string status, string? errorMessage = null)
+    {
+        try
+        {
+            var emailJob = await _emailJobRepository.GetByIdAsync(emailJobId);
+            if (emailJob == null)
+            {
+                throw new ArgumentException("Email job not found");
+            }
+
+            emailJob.Status = status;
+            emailJob.UpdatedAt = DateTime.UtcNow;
+            
+            if (status == "sent")
+            {
+                emailJob.SentAt = DateTime.UtcNow;
+            }
+            else if ((status == "failed" || status == "queued") && !string.IsNullOrEmpty(errorMessage))
+            {
+                emailJob.ErrorMessage = errorMessage;
+            }
+
+            await _emailJobRepository.UpdateAsync(emailJob);
+
+            _logger.LogInformation("Updated email job {EmailJobId} status to {Status}", emailJobId, status);
+            
+            // Invalidate email jobs cache for the user
+            _cacheService.RemovePattern($"email_jobs:{emailJob.SentBy}:*");
+            _logger.LogDebug("📦 [CACHE] Invalidated email jobs cache for user: {UserId}", emailJob.SentBy);
+            
+            return await MapToEmailJobDtoAsync(emailJob);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error updating email job status: {EmailJobId}", emailJobId);
+            throw;
+        }
+    }
+
+    public async Task<EmailJobDto> CreateEmailJobAsync(EmailJob emailJob)
+    {
+        try
+        {
+            // Use raw SQL to insert only the EmailJob without any related entities
+            var sql = @"
+                INSERT INTO [EmailJobs] 
+                ([Id], [LetterTypeDefinitionId], [Subject], [Content], [Attachments], [Status], [SentBy], 
+                 [RecipientEmail], [RecipientName], [SendGridMessageId], [TrackingId], [CreatedAt], [UpdatedAt], [SentAt], [RetryCount])
+                VALUES 
+                (@Id, @LetterTypeDefinitionId, @Subject, @Content, @Attachments, @Status, @SentBy, 
+                 @RecipientEmail, @RecipientName, @SendGridMessageId, @TrackingId, @CreatedAt, @UpdatedAt, @SentAt, @RetryCount)";
+
+            var parameters = new[]
+            {
+                new Microsoft.Data.SqlClient.SqlParameter("@Id", emailJob.Id),
+                new Microsoft.Data.SqlClient.SqlParameter("@LetterTypeDefinitionId", emailJob.LetterTypeDefinitionId),
+                new Microsoft.Data.SqlClient.SqlParameter("@Subject", emailJob.Subject ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@Content", emailJob.Content ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@Attachments", emailJob.Attachments ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@Status", emailJob.Status),
+                new Microsoft.Data.SqlClient.SqlParameter("@SentBy", emailJob.SentBy),
+                new Microsoft.Data.SqlClient.SqlParameter("@RecipientEmail", emailJob.RecipientEmail ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@RecipientName", emailJob.RecipientName ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@SendGridMessageId", emailJob.SendGridMessageId ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@TrackingId", emailJob.TrackingId ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@CreatedAt", emailJob.CreatedAt),
+                new Microsoft.Data.SqlClient.SqlParameter("@UpdatedAt", emailJob.UpdatedAt),
+                new Microsoft.Data.SqlClient.SqlParameter("@SentAt", emailJob.SentAt ?? (object)DBNull.Value),
+                new Microsoft.Data.SqlClient.SqlParameter("@RetryCount", emailJob.RetryCount)
+            };
+
+            await _context.Database.ExecuteSqlRawAsync(sql, parameters);
+
+            _logger.LogInformation("Created email job {EmailJobId}", emailJob.Id);
+            
+            // Invalidate email jobs cache for the user
+            _cacheService.RemovePattern($"email_jobs:{emailJob.SentBy}:*");
+            _logger.LogDebug("📦 [CACHE] Invalidated email jobs cache for user: {UserId}", emailJob.SentBy);
+            
+            return await MapToEmailJobDtoAsync(emailJob);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error creating email job");
+            throw;
+        }
+    }
+
+    public Task<bool> ValidateEmailAddressAsync(string email)
+        {
+            if (string.IsNullOrWhiteSpace(email))
+            return Task.FromResult(false);
+
+            // Basic email format validation
+            var emailRegex = new System.Text.RegularExpressions.Regex(@"^[^@\s]+@[^@\s]+\.[^@\s]+$");
+            if (!emailRegex.IsMatch(email))
+            return Task.FromResult(false);
+
+            // Additional validation could be added here (e.g., DNS lookup, disposable email check, etc.)
+            _logger.LogDebug("Email address {Email} validated successfully", email);
+        return Task.FromResult(true);
     }
 }

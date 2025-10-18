@@ -17,6 +17,9 @@ public class UploadFileRequest
     [MaxLength(50)]
     public string? SubCategory { get; set; }
 
+    [MaxLength(255)]
+    public string? Description { get; set; }
+
     public Guid? ParentId { get; set; }
     public string? ParentType { get; set; }
     public bool IsTemporary { get; set; } = false;
@@ -33,6 +36,9 @@ public class UploadTemplateRequest : UploadFileRequest
     [Required]
     [MaxLength(50)]
     public string Type { get; set; } = string.Empty;
+
+    [MaxLength(100)]
+    public string? TabId { get; set; }
 
     public string? Placeholders { get; set; } // JSON
 }

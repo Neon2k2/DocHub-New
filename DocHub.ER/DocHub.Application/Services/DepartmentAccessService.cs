@@ -9,20 +9,20 @@ namespace DocHub.Application.Services;
 
 public class DepartmentAccessService : IDepartmentAccessService
 {
-    private readonly IDbContext _dbContext;
     private readonly IRepository<User> _userRepository;
-    private readonly IRepository<LetterTypeDefinition> _letterTypeRepository;
+    private readonly ILetterTypeDefinitionRepository _letterTypeRepository;
+    private readonly IUserRoleRepository _userRoleRepository;
     private readonly ILogger<DepartmentAccessService> _logger;
 
     public DepartmentAccessService(
-        IDbContext dbContext,
         IRepository<User> userRepository,
-        IRepository<LetterTypeDefinition> letterTypeRepository,
+        ILetterTypeDefinitionRepository letterTypeRepository,
+        IUserRoleRepository userRoleRepository,
         ILogger<DepartmentAccessService> logger)
     {
-        _dbContext = dbContext;
         _userRepository = userRepository;
         _letterTypeRepository = letterTypeRepository;
+        _userRoleRepository = userRoleRepository;
         _logger = logger;
     }
 
@@ -110,17 +110,19 @@ public class DepartmentAccessService : IDepartmentAccessService
             // SuperAdmin and Admin can access all tabs
             if (await UserHasRoleAsync(userId, "SuperAdmin") || await UserHasRoleAsync(userId, "Admin"))
             {
-                return await _dbContext.LetterTypeDefinitions
+                var allTabs = await _letterTypeRepository.GetAllAsync();
+                return allTabs
                     .Where(lt => lt.IsActive)
                     .Select(lt => lt.Id)
-                    .ToListAsync();
+                    .ToList();
             }
 
             // Regular users can only access tabs from their department (or tabs without a department)
-            return await _dbContext.LetterTypeDefinitions
+            var userTabs = await _letterTypeRepository.GetAllAsync();
+            return userTabs
                 .Where(lt => lt.IsActive && (string.IsNullOrEmpty(lt.Department) || lt.Department.ToLower() == user.Department.ToLower()))
                 .Select(lt => lt.Id)
-                .ToListAsync();
+                .ToList();
         }
         catch (Exception ex)
         {
@@ -184,7 +186,8 @@ public class DepartmentAccessService : IDepartmentAccessService
             var isAdmin = await UserHasRoleAsync(userId, "SuperAdmin") || await UserHasRoleAsync(userId, "Admin");
             var hasManagePermission = await UserHasPermissionAsync(userId, "tabs.manage");
 
-            var tabs = await _dbContext.LetterTypeDefinitions
+            var allTabs = await _letterTypeRepository.GetAllAsync();
+            var tabs = allTabs
                 .Where(lt => lt.IsActive && (isAdmin || lt.Department.ToLower() == user.Department.ToLower()))
                 .Select(lt => new TabAccessDto
                 {
@@ -195,7 +198,7 @@ public class DepartmentAccessService : IDepartmentAccessService
                     CanEdit = isAdmin || hasManagePermission,
                     CanDelete = isAdmin || hasManagePermission
                 })
-                .ToListAsync();
+                .ToList();
 
             return tabs;
         }
@@ -210,7 +213,7 @@ public class DepartmentAccessService : IDepartmentAccessService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.Role)
                 .Where(ur => ur.UserId == userId && (ur.ExpiresAt == null || ur.ExpiresAt > DateTime.UtcNow))
                 .AnyAsync(ur => ur.Role.Name == roleName && ur.Role.IsActive);
@@ -226,7 +229,7 @@ public class DepartmentAccessService : IDepartmentAccessService
     {
         try
         {
-            return await _dbContext.UserRoles
+            return await _userRoleRepository.GetQueryable()
                 .Include(ur => ur.Role)
                 .ThenInclude(r => r.RolePermissions)
                 .ThenInclude(rp => rp.Permission)

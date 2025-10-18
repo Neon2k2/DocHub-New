@@ -1,11 +1,10 @@
-using DocHub.Application.Services;
-using DocHub.Shared.DTOs.Documents;
+using DocHub.Core.Interfaces;
+using DocHub.Core.Entities;
 using DocHub.Shared.DTOs.Common;
+using DocHub.Shared.DTOs.Emails;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using System.Security.Claims;
-using System.Text.Json;
-using DocHub.Shared.DTOs.Files;
 
 namespace DocHub.API.Controllers;
 
@@ -14,264 +13,204 @@ namespace DocHub.API.Controllers;
 [Authorize]
 public class DocumentController : ControllerBase
 {
-    private readonly DocumentGenerationService _documentService;
+    private readonly IDynamicLetterGenerationService _letterGenerationService;
     private readonly ILogger<DocumentController> _logger;
 
-    public DocumentController(DocumentGenerationService documentService, ILogger<DocumentController> logger)
+    public DocumentController(IDynamicLetterGenerationService letterGenerationService, ILogger<DocumentController> logger)
     {
-        _documentService = documentService;
+        _letterGenerationService = letterGenerationService;
         _logger = logger;
     }
 
-    [HttpPost("generate")]
-    public async Task<ActionResult<ApiResponse<GeneratedDocumentDto>>> GenerateDocument([FromBody] GenerateDocumentRequest request)
+    private static DocumentTemplate MapToEntity(DocumentTemplateDto dto)
+    {
+        if (!Guid.TryParse(dto.Id, out var templateId))
+        {
+            throw new ArgumentException($"Invalid template ID format: {dto.Id}");
+        }
+        
+        if (!Guid.TryParse(dto.FileId, out var fileId))
+        {
+            throw new ArgumentException($"Invalid file ID format: {dto.FileId}");
+        }
+
+        return new DocumentTemplate
+        {
+            Id = templateId,
+            Name = dto.Name,
+            Type = dto.Type,
+            Category = dto.Category,
+            FileId = fileId,
+            FileName = dto.FileName,
+            Placeholders = dto.Placeholders,
+            IsActive = dto.IsActive,
+            CreatedAt = dto.CreatedAt,
+            UpdatedAt = dto.UpdatedAt
+        };
+    }
+
+    [HttpPost("{tabId}/generate-letters")]
+    public async Task<IActionResult> GenerateLetters(string tabId, [FromBody] DocHub.Shared.DTOs.Emails.GenerateLettersRequest request)
     {
         try
         {
             if (!ModelState.IsValid)
             {
-                return BadRequest(ApiResponse<GeneratedDocumentDto>.ErrorResult("Invalid request data"));
+                _logger.LogError("❌ [GENERATE-LETTERS] Model validation failed: {ModelState}", string.Join(", ", ModelState.Values.SelectMany(v => v.Errors).Select(e => e.ErrorMessage)));
+                return BadRequest("Invalid request data");
             }
 
-            var userId = GetCurrentUserId();
-            var document = await _documentService.GenerateDocumentAsync(request, userId);
-            return Ok(ApiResponse<GeneratedDocumentDto>.SuccessResult(document));
+            _logger.LogInformation("🔍 [GENERATE-LETTERS] Generating letters for tab: {TabId}", tabId);
+            _logger.LogInformation("🔍 [GENERATE-LETTERS] Employees count: {Count}", request.Employees.Count);
+            
+            // Log first employee's dynamic fields for debugging
+            if (request.Employees.Count > 0)
+            {
+                var firstEmp = request.Employees[0];
+                _logger.LogInformation("🔍 [GENERATE-LETTERS] First employee: {EmployeeId}, Name: {Name}", firstEmp.EmployeeId, firstEmp.Name);
+                _logger.LogInformation("🔍 [GENERATE-LETTERS] First employee DynamicFields count: {Count}", firstEmp.DynamicFields?.Count ?? 0);
+                if (firstEmp.DynamicFields != null && firstEmp.DynamicFields.Any())
+                {
+                    _logger.LogInformation("🔍 [GENERATE-LETTERS] First employee DynamicFields keys: {Keys}", string.Join(", ", firstEmp.DynamicFields.Keys));
+                    _logger.LogInformation("🔍 [GENERATE-LETTERS] First employee DynamicFields data: {Data}", 
+                        System.Text.Json.JsonSerializer.Serialize(firstEmp.DynamicFields, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+                }
+                else
+                {
+                    _logger.LogWarning("⚠️ [GENERATE-LETTERS] First employee DynamicFields is EMPTY or NULL!");
+                }
+            }
+            
+            // Map request.Employees and request.Templates to employees list
+            var employees = new List<(EmployeeDto employee, DocumentTemplate template)>();
+            for (int i = 0; i < request.Employees.Count; i++)
+            {
+                var employee = request.Employees[i];
+                var templateDto = request.Templates.Count > i ? request.Templates[i] : request.Templates.FirstOrDefault();
+                if (templateDto != null)
+                {
+                    var template = MapToEntity(templateDto);
+                    employees.Add((employee, template));
+                }
+            }
+            
+            var signaturePath = request.SignaturePath;
+            var tabDto = request.TabDto;
+            
+            _logger.LogInformation("🔍 [GENERATE-LETTERS] Calling GenerateLetterZipAsync with {Count} employees", employees.Count);
+            var zipBytes = await _letterGenerationService.GenerateLetterZipAsync(tabDto, employees, signaturePath);
+            
+            if (zipBytes == null || zipBytes.Length == 0)
+            {
+                _logger.LogWarning("❌ [GENERATE-LETTERS] Failed to generate ZIP file");
+                return BadRequest("Failed to generate letters");
+            }
+            
+            _logger.LogInformation("✅ [GENERATE-LETTERS] Successfully generated ZIP file with {Size} bytes for tab: {TabId}", zipBytes.Length, tabId);
+            
+            // Return the ZIP file directly as binary
+            return File(zipBytes, "application/zip", $"generated-letters-{DateTime.Now:yyyy-MM-dd}.zip");
         }
         catch (ArgumentException ex)
         {
-            return BadRequest(ApiResponse<GeneratedDocumentDto>.ErrorResult(ex.Message));
+            _logger.LogWarning(ex, "❌ [GENERATE-LETTERS] Invalid request for generating letters: {Message}", ex.Message);
+            return BadRequest(ex.Message);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error generating document");
-            return StatusCode(500, ApiResponse<GeneratedDocumentDto>.ErrorResult("An error occurred while generating document"));
+            _logger.LogError(ex, "❌ [GENERATE-LETTERS] Error generating letters for tab: {TabId}", tabId);
+            return StatusCode(500, "An error occurred while generating letters. Please check the logs.");
         }
     }
 
-    [HttpPost("generate-frontend")]
-    public async Task<ActionResult<ApiResponse<GeneratedDocumentDto>>> GenerateDocumentFrontend([FromBody] FrontendGenerateDocumentRequest request)
+    [HttpPost("{tabId}/generate-preview")]
+    public async Task<IActionResult> GeneratePreview(string tabId, [FromBody] DocHub.Shared.DTOs.Emails.GeneratePreviewRequest request)
     {
         try
         {
+            _logger.LogInformation("🔍 [GENERATE-PREVIEW] Received request for tab: {TabId}", tabId);
+            _logger.LogInformation("🔍 [GENERATE-PREVIEW] Request data: {RequestData}", System.Text.Json.JsonSerializer.Serialize(request, new System.Text.Json.JsonSerializerOptions { WriteIndented = true }));
+            
             if (!ModelState.IsValid)
             {
-                return BadRequest(ApiResponse<GeneratedDocumentDto>.ErrorResult("Invalid request data"));
+                _logger.LogError("❌ [GENERATE-PREVIEW] Model validation failed: {ModelState}", string.Join(", ", ModelState.Values.SelectMany(v => v.Errors).Select(e => e.ErrorMessage)));
+                return BadRequest("Invalid request data");
             }
 
-            var userId = GetCurrentUserId();
-
-            // Convert frontend request to backend request
-            var backendRequest = await ConvertFrontendRequest(request, userId);
-
-            var document = await _documentService.GenerateDocumentAsync(backendRequest, userId);
-            return Ok(ApiResponse<GeneratedDocumentDto>.SuccessResult(document));
+            _logger.LogInformation("Generating preview for tab: {TabId}", tabId);
+            var tabDto = request.TabDto;
+            var employee = request.Employee;
+            var template = MapToEntity(request.Template);
+            var signaturePath = request.SignaturePath;
+            var employeeData = request.EmployeeData;
+            var result = await _letterGenerationService.GeneratePdfPreviewAsync(tabDto, employee, template, signaturePath, employeeData);
+            if (result == null)
+            {
+                _logger.LogWarning("Failed to generate preview for tab: {TabId}", tabId);
+                return BadRequest("Failed to generate preview");
+            }
+            
+            _logger.LogInformation("Successfully generated preview for tab: {TabId}", tabId);
+            return File(result, "application/pdf", $"preview_{employee.Id}_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.pdf");
         }
         catch (ArgumentException ex)
         {
-            return BadRequest(ApiResponse<GeneratedDocumentDto>.ErrorResult(ex.Message));
+            _logger.LogWarning(ex, "Invalid request for generating preview: {Message}", ex.Message);
+            return BadRequest(ex.Message);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error generating document from frontend request");
-            return StatusCode(500, ApiResponse<GeneratedDocumentDto>.ErrorResult("An error occurred while generating document"));
+            _logger.LogError(ex, "Error generating preview for tab: {TabId}", tabId);
+            return StatusCode(500, "An error occurred while generating preview");
         }
     }
 
-    [HttpPost("generate-bulk")]
-    public async Task<ActionResult<IEnumerable<GeneratedDocumentDto>>> GenerateBulkDocuments([FromBody] GenerateBulkDocumentsRequest request)
+    [HttpPost("{tabId}/generate-single-letter")]
+    public async Task<IActionResult> GenerateSingleLetter(string tabId, [FromBody] DocHub.Shared.DTOs.Emails.GeneratePreviewRequest request)
     {
         try
         {
+            _logger.LogInformation("🔍 [GENERATE-SINGLE] Received request for tab: {TabId}, employee: {EmployeeId}", tabId, request.Employee.EmployeeId);
+            
             if (!ModelState.IsValid)
             {
-                return BadRequest(ModelState);
+                _logger.LogError("❌ [GENERATE-SINGLE] Model validation failed: {ModelState}", string.Join(", ", ModelState.Values.SelectMany(v => v.Errors).Select(e => e.ErrorMessage)));
+                return BadRequest("Invalid request data");
             }
 
-            var userId = GetCurrentUserId();
-            var documents = await _documentService.GenerateBulkDocumentsAsync(request, userId);
-            return Ok(documents);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error generating bulk documents");
-            return StatusCode(500, new { message = "An error occurred while generating bulk documents" });
-        }
-    }
+            var tabDto = request.TabDto;
+            var employee = request.Employee;
+            var template = MapToEntity(request.Template);
+            var signaturePath = request.SignaturePath;
+            var employeeData = request.EmployeeData ?? employee.DynamicFields;
 
-    [HttpPost("preview")]
-    public async Task<ActionResult<DocumentPreviewDto>> PreviewDocument([FromBody] PreviewDocumentRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
+            _logger.LogInformation("🔍 [GENERATE-SINGLE] Generating DOCX letter for employee: {EmployeeId}", employee.EmployeeId);
+            
+            // Generate letter WITH database storage (storeInDatabase = true)
+            var letterBytes = await _letterGenerationService.GenerateLetterAsync(tabDto, employee, template, signaturePath, employeeData, storeInDatabase: true);
+            
+            if (letterBytes == null || letterBytes.Length == 0)
             {
-                return BadRequest(ModelState);
+                _logger.LogWarning("❌ [GENERATE-SINGLE] Failed to generate letter for employee: {EmployeeId}", employee.EmployeeId);
+                return BadRequest("Failed to generate letter");
             }
-
-            var userId = GetCurrentUserId();
-            var preview = await _documentService.PreviewDocumentAsync(request, userId);
-            return Ok(preview);
+            
+            _logger.LogInformation("✅ [GENERATE-SINGLE] Successfully generated DOCX file with {Size} bytes for employee: {EmployeeId}", letterBytes.Length, employee.EmployeeId);
+            
+            // Return the DOCX file directly as binary
+            var fileName = $"{employee.EmployeeId}_{tabDto.Name.Replace(" ", "_")}.docx";
+            return File(letterBytes, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", fileName);
         }
         catch (ArgumentException ex)
         {
-            return BadRequest(new { message = ex.Message });
+            _logger.LogWarning(ex, "❌ [GENERATE-SINGLE] Invalid request: {Message}", ex.Message);
+            return BadRequest(ex.Message);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error previewing document");
-            return StatusCode(500, new { message = "An error occurred while previewing document" });
+            _logger.LogError(ex, "❌ [GENERATE-SINGLE] Error generating letter for tab: {TabId}", tabId);
+            return StatusCode(500, "An error occurred while generating the letter. Please check the logs.");
         }
-    }
-
-    [HttpGet("{documentId}/download")]
-    public async Task<IActionResult> DownloadDocument(Guid documentId, [FromQuery] string format = "docx")
-    {
-        try
-        {
-            var stream = await _documentService.DownloadDocumentAsync(documentId, format);
-            return File(stream, "application/vnd.openxmlformats-officedocument.wordprocessingml.document", $"document_{documentId}.{format}");
-        }
-        catch (ArgumentException ex)
-        {
-            return NotFound(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error downloading document {DocumentId}", documentId);
-            return StatusCode(500, new { message = "An error occurred while downloading document" });
-        }
-    }
-
-    [HttpPost("process-template")]
-    public async Task<ActionResult<DocumentTemplateDto>> ProcessTemplate([FromBody] ProcessTemplateRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var userId = GetCurrentUserId();
-            var template = await _documentService.ProcessTemplateAsync(request, userId);
-            return Ok(template);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error processing template");
-            return StatusCode(500, new { message = "An error occurred while processing template" });
-        }
-    }
-
-    [HttpGet("templates/{templateId}/placeholders")]
-    public async Task<ActionResult<IEnumerable<string>>> GetPlaceholders(Guid templateId)
-    {
-        try
-        {
-            var placeholders = await _documentService.ExtractPlaceholdersAsync(templateId);
-            return Ok(placeholders);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error extracting placeholders from template {TemplateId}", templateId);
-            return StatusCode(500, new { message = "An error occurred while extracting placeholders" });
-        }
-    }
-
-    [HttpGet("templates/{templateId}/validate")]
-    public async Task<ActionResult<bool>> ValidateTemplate(Guid templateId)
-    {
-        try
-        {
-            var isValid = await _documentService.ValidateTemplateAsync(templateId);
-            return Ok(new { isValid });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error validating template {TemplateId}", templateId);
-            return StatusCode(500, new { message = "An error occurred while validating template" });
-        }
-    }
-
-    [HttpPost("insert-signature")]
-    public async Task<ActionResult<GeneratedDocumentDto>> InsertSignature([FromBody] InsertSignatureRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var userId = GetCurrentUserId();
-            var document = await _documentService.InsertSignatureIntoDocumentAsync(request, userId);
-            return Ok(document);
-        }
-        catch (ArgumentException ex)
-        {
-            return BadRequest(new { message = ex.Message });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error inserting signature into document");
-            return StatusCode(500, new { message = "An error occurred while inserting signature" });
-        }
-    }
-
-    // Signature processing is handled by SignatureController
-    // This endpoint has been moved to /api/signature/process
-
-    [HttpPost("validate-signature")]
-    public async Task<ActionResult<bool>> ValidateSignature([FromBody] ValidateSignatureRequest request)
-    {
-        try
-        {
-            if (!ModelState.IsValid)
-            {
-                return BadRequest(ModelState);
-            }
-
-            var isValid = await _documentService.ValidateSignatureQualityAsync(request.SignatureData);
-            return Ok(new { isValid });
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error validating signature");
-            return StatusCode(500, new { message = "An error occurred while validating signature" });
-        }
-    }
-
-    private Task<GenerateDocumentRequest> ConvertFrontendRequest(FrontendGenerateDocumentRequest request, string userId)
-    {
-        // For now, we'll assume the employeeId maps to a TabDataRecord
-        // In a real implementation, you would look up the employee and find the corresponding TabDataRecord
-        // and determine the LetterTypeDefinition based on the template
-
-        // This is a simplified mapping - in reality, you'd need to:
-        // 1. Find the TabDataRecord by employeeId
-        // 2. Determine the LetterTypeDefinition from the template
-        // 3. Convert placeholderData to ProcessingOptions JSON
-
-        return Task.FromResult(new GenerateDocumentRequest
-        {
-            LetterTypeDefinitionId = Guid.NewGuid(), // This should be determined from the template
-            ExcelUploadId = request.EmployeeId, // Assuming employeeId maps to ExcelUploadId
-            TemplateId = request.TemplateId,
-            SignatureId = request.SignatureId,
-            ProcessingOptions = JsonSerializer.Serialize(request.PlaceholderData)
-        });
     }
 
     private string GetCurrentUserId()

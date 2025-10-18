@@ -65,6 +65,9 @@ public class EmailJob
     [MaxLength(100)]
     public string? SendGridMessageId { get; set; }
 
+    [MaxLength(100)]
+    public string? ProviderId { get; set; }
+
     [MaxLength(500)]
     public string? ErrorMessage { get; set; }
 
@@ -73,6 +76,11 @@ public class EmailJob
 
     [MaxLength(255)]
     public string? RecipientName { get; set; }
+
+    public Guid? SignatureId { get; set; }
+
+    [MaxLength(255)]
+    public string? SignatureName { get; set; }
 
     public DateTime? ProcessedAt { get; set; }
 
@@ -92,6 +100,8 @@ public class EmailJob
     [ForeignKey("DocumentId")]
     public virtual GeneratedDocument? Document { get; set; }
 
+    [ForeignKey("SignatureId")]
+    public virtual Signature? Signature { get; set; }
 
     [ForeignKey("SentBy")]
     public virtual User SentByUser { get; set; } = null!;

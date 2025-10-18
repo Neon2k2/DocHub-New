@@ -32,10 +32,16 @@ public class ExcelUpload
 
     public bool IsProcessed { get; set; } = false;
 
+    public bool IsActive { get; set; } = true;
+
     public int ProcessedRows { get; set; } = 0;
 
     [Required]
     public Guid ProcessedBy { get; set; }
+
+    public Guid? UploadedBy { get; set; }
+
+    public DateTime? UploadedAt { get; set; }
 
     public DateTime CreatedAt { get; set; } = DateTime.UtcNow;
 

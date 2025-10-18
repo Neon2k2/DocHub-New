@@ -17,8 +17,17 @@ public class DocumentTemplate
     [MaxLength(50)]
     public string Type { get; set; } = string.Empty;
 
+    [MaxLength(100)]
+    public string? Category { get; set; }
+
+    [MaxLength(100)]
+    public string? TabId { get; set; }
+
     [Required]
     public Guid FileId { get; set; }
+
+    [MaxLength(255)]
+    public string? FileName { get; set; }
 
     [Column(TypeName = "nvarchar(max)")]
     public string? Placeholders { get; set; } // JSON

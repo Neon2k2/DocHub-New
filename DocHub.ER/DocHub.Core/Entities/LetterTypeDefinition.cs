@@ -22,7 +22,7 @@ public class LetterTypeDefinition
 
     [Required]
     [MaxLength(20)]
-    public string DataSourceType { get; set; } = string.Empty; // "Database" or "Excel"
+    public string DataSourceType { get; set; } = string.Empty; // Always "Excel" now
 
     [Required]
     [MaxLength(20)]

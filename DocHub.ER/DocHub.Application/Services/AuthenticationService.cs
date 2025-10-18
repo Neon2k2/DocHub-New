@@ -17,24 +17,24 @@ namespace DocHub.Application.Services;
 public class AuthenticationService : IAuthenticationService
 {
     private readonly IUserRepository _userRepository;
+    private readonly IRefreshTokenRepository _refreshTokenRepository;
     private readonly IConfiguration _configuration;
     private readonly ILogger<AuthenticationService> _logger;
-    private readonly IDbContext _dbContext;
     private readonly ISessionManagementService _sessionManagementService;
     private readonly IHttpContextAccessor _httpContextAccessor;
 
     public AuthenticationService(
         IUserRepository userRepository,
+        IRefreshTokenRepository refreshTokenRepository,
         IConfiguration configuration,
         ILogger<AuthenticationService> logger,
-        IDbContext dbContext,
         ISessionManagementService sessionManagementService,
         IHttpContextAccessor httpContextAccessor)
     {
         _userRepository = userRepository;
+        _refreshTokenRepository = refreshTokenRepository;
         _configuration = configuration;
         _logger = logger;
-        _dbContext = dbContext;
         _sessionManagementService = sessionManagementService;
         _httpContextAccessor = httpContextAccessor;
     }
@@ -92,7 +92,6 @@ public class AuthenticationService : IAuthenticationService
             // Update last login
             user.LastLoginAt = DateTime.UtcNow;
             await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
 
             // Prepare contextual info
             var httpContext = _httpContextAccessor.HttpContext;
@@ -102,7 +101,15 @@ public class AuthenticationService : IAuthenticationService
             // Create persistent refresh token (DB)
             var refreshToken = GenerateRefreshToken(user.Id);
             var refreshTokenExpiry = DateTime.UtcNow.AddDays(7);
-            await _sessionManagementService.CreateRefreshTokenAsync(user.Id, refreshToken, refreshTokenExpiry);
+            
+            var refreshTokenEntity = new RefreshToken
+            {
+                UserId = user.Id,
+                Token = refreshToken,
+                ExpiresAt = refreshTokenExpiry,
+                CreatedAt = DateTime.UtcNow
+            };
+            await _refreshTokenRepository.AddAsync(refreshTokenEntity);
 
             // Create session record and include SessionId in JWT
             var sessionToken = Guid.NewGuid().ToString("N");
@@ -142,8 +149,8 @@ public class AuthenticationService : IAuthenticationService
             }
 
             // Validate refresh token against DB store
-            var stored = await _sessionManagementService.GetRefreshTokenAsync(request.RefreshToken);
-            if (stored == null || !stored.IsActive)
+            var stored = await _refreshTokenRepository.GetByTokenAsync(request.RefreshToken);
+            if (stored == null || !stored.IsActive || stored.ExpiresAt <= DateTime.UtcNow)
             {
                 throw new UnauthorizedAccessException("Invalid or expired refresh token");
             }
@@ -155,10 +162,18 @@ public class AuthenticationService : IAuthenticationService
             }
 
             // Revoke old token and issue a new pair
-            await _sessionManagementService.RevokeRefreshTokenAsync(stored.Id, "Rotated on refresh", stored.UserId.ToString());
+            await _refreshTokenRepository.RevokeTokenAsync(request.RefreshToken);
             var newRefreshToken = GenerateRefreshToken(user.Id);
             var newRefreshExpiry = DateTime.UtcNow.AddDays(7);
-            await _sessionManagementService.CreateRefreshTokenAsync(user.Id, newRefreshToken, newRefreshExpiry);
+            
+            var newRefreshTokenEntity = new RefreshToken
+            {
+                UserId = user.Id,
+                Token = newRefreshToken,
+                ExpiresAt = newRefreshExpiry,
+                CreatedAt = DateTime.UtcNow
+            };
+            await _refreshTokenRepository.AddAsync(newRefreshTokenEntity);
 
             var newJwt = GenerateJwtToken(user, null);
 
@@ -187,7 +202,7 @@ public class AuthenticationService : IAuthenticationService
         {
             _logger.LogInformation("User {UserId} logged out", userId);
             // Revoke all active refresh tokens and terminate other sessions
-            await _sessionManagementService.RevokeAllUserRefreshTokensAsync(Guid.Parse(userId), "User logout", userId);
+            await _refreshTokenRepository.RevokeAllUserTokensAsync(Guid.Parse(userId));
             await _sessionManagementService.TerminateAllUserSessionsAsync(Guid.Parse(userId), "User logout", userId, true);
         }
         catch (Exception ex)
@@ -223,113 +238,6 @@ public class AuthenticationService : IAuthenticationService
         catch
         {
             return Task.FromResult(false);
-        }
-    }
-
-    public async Task<DocHub.Shared.DTOs.Users.UserDto> GetUserAsync(string userId)
-    {
-        try
-        {
-            var user = await _userRepository.GetByIdAsync(Guid.Parse(userId));
-            if (user == null)
-            {
-                throw new ArgumentException("User not found");
-            }
-
-            return MapToUserDto(user);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting user: {UserId}", userId);
-            throw;
-        }
-    }
-
-    public async Task<DocHub.Shared.DTOs.Users.UserDto> GetUserByEmailAsync(string email)
-    {
-        try
-        {
-            var user = await _userRepository.GetByEmailAsync(email);
-            if (user == null)
-            {
-                throw new ArgumentException("User not found");
-            }
-
-            return MapToUserDto(user);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error getting user by email: {Email}", email);
-            throw;
-        }
-    }
-
-    public async Task<bool> ChangePasswordAsync(string userId, string currentPassword, string newPassword)
-    {
-        try
-        {
-            var user = await _userRepository.GetByIdAsync(Guid.Parse(userId));
-            if (user == null)
-            {
-                throw new ArgumentException("User not found");
-            }
-
-            if (!VerifyPassword(currentPassword, user.PasswordHash))
-            {
-                return false;
-            }
-
-            user.PasswordHash = HashPassword(newPassword);
-            user.UpdatedAt = DateTime.UtcNow;
-            await _userRepository.UpdateAsync(user);
-            await _dbContext.SaveChangesAsync();
-
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error changing password for user: {UserId}", userId);
-            throw;
-        }
-    }
-
-    public async Task<bool> ResetPasswordAsync(string email)
-    {
-        try
-        {
-            var user = await _userRepository.GetByEmailAsync(email);
-            if (user == null)
-            {
-                // Don't reveal if user exists or not
-                return true;
-            }
-
-            // In a real implementation, you would generate a reset token
-            // and send it via email
-            _logger.LogInformation("Password reset requested for email: {Email}", email);
-            return true;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error resetting password for email: {Email}", email);
-            throw;
-        }
-    }
-
-    public Task<bool> ConfirmPasswordResetAsync(string email, string token, string newPassword)
-    {
-        try
-        {
-            // In a real implementation, you would validate the reset token
-            // and update the password
-            // For now, we'll return false indicating password reset is not implemented
-            _logger.LogInformation("Password reset confirmation requested for email: {Email}", email);
-            return Task.FromResult(false);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError(ex, "Error confirming password reset for email: {Email}", email);
-            throw;
         }
     }
 

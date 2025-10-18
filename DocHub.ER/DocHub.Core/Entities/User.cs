@@ -87,6 +87,8 @@ public class User
     [MaxLength(1000)]
     public string? Notes { get; set; }
 
+    public DateTime? DeletedAt { get; set; }
+
     // Navigation properties
     public virtual ICollection<UserRole> UserRoles { get; set; } = new List<UserRole>();
     public virtual ICollection<FileReference> FileReferences { get; set; } = new List<FileReference>();

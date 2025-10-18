@@ -16,9 +16,35 @@ public class Repository<T> : IRepository<T> where T : class
         _dbSet = context.Set<T>();
     }
 
-    public virtual async Task<T?> GetByIdAsync(Guid id)
+    public virtual async Task<T> AddAsync(T entity)
     {
-        return await _dbSet.FindAsync(id);
+        await _dbSet.AddAsync(entity);
+        await _context.SaveChangesAsync();
+        return entity;
+    }
+
+    public virtual async Task<IEnumerable<T>> AddRangeAsync(IEnumerable<T> entities)
+    {
+        await _dbSet.AddRangeAsync(entities);
+        await _context.SaveChangesAsync();
+        return entities;
+    }
+
+    public virtual async Task DeleteAsync(T entity)
+    {
+        _dbSet.Remove(entity);
+        await _context.SaveChangesAsync();
+    }
+
+    public virtual async Task DeleteRangeAsync(IEnumerable<T> entities)
+    {
+        _dbSet.RemoveRange(entities);
+        await _context.SaveChangesAsync();
+    }
+
+    public virtual async Task<IEnumerable<T>> FindAsync(Expression<Func<T, bool>> expression)
+    {
+        return await _dbSet.Where(expression).ToListAsync();
     }
 
     public virtual async Task<IEnumerable<T>> GetAllAsync()
@@ -26,63 +52,33 @@ public class Repository<T> : IRepository<T> where T : class
         return await _dbSet.ToListAsync();
     }
 
-    public virtual async Task<IEnumerable<T>> FindAsync(Expression<Func<T, bool>> predicate)
+    public virtual async Task<T?> GetByIdAsync(Guid id)
     {
-        return await _dbSet.Where(predicate).ToListAsync();
+        return await _dbSet.FindAsync(id);
     }
 
-    public virtual async Task<T?> FirstOrDefaultAsync(Expression<Func<T, bool>> predicate)
-    {
-        return await _dbSet.FirstOrDefaultAsync(predicate);
-    }
-
-    public virtual async Task<bool> AnyAsync(Expression<Func<T, bool>> predicate)
-    {
-        return await _dbSet.AnyAsync(predicate);
-    }
-
-    public virtual async Task<int> CountAsync(Expression<Func<T, bool>>? predicate = null)
-    {
-        if (predicate == null)
-            return await _dbSet.CountAsync();
-        
-        return await _dbSet.CountAsync(predicate);
-    }
-
-    public virtual async Task<T> AddAsync(T entity)
-    {
-        await _dbSet.AddAsync(entity);
-        return entity;
-    }
-
-    public virtual async Task<IEnumerable<T>> AddRangeAsync(IEnumerable<T> entities)
-    {
-        await _dbSet.AddRangeAsync(entities);
-        return entities;
-    }
-
-    public virtual Task UpdateAsync(T entity)
+    public virtual async Task UpdateAsync(T entity)
     {
         _dbSet.Update(entity);
-        return Task.CompletedTask;
+        await _context.SaveChangesAsync();
     }
 
-    public virtual Task UpdateRangeAsync(IEnumerable<T> entities)
+    public virtual async Task UpdateRangeAsync(IEnumerable<T> entities)
     {
         _dbSet.UpdateRange(entities);
-        return Task.CompletedTask;
+        await _context.SaveChangesAsync();
     }
 
-    public virtual Task DeleteAsync(T entity)
+    public virtual async Task<int> CountAsync(Expression<Func<T, bool>>? expression = null)
     {
-        _dbSet.Remove(entity);
-        return Task.CompletedTask;
+        if (expression == null)
+            return await _dbSet.CountAsync();
+        return await _dbSet.CountAsync(expression);
     }
 
-    public virtual Task DeleteRangeAsync(IEnumerable<T> entities)
+    public virtual IQueryable<T> GetQueryable()
     {
-        _dbSet.RemoveRange(entities);
-        return Task.CompletedTask;
+        return _dbSet.AsQueryable();
     }
 
     public virtual async Task DeleteByIdAsync(Guid id)
@@ -94,7 +90,78 @@ public class Repository<T> : IRepository<T> where T : class
         }
     }
 
-    public virtual async Task<IEnumerable<T>> GetPagedAsync(int page, int pageSize, Expression<Func<T, bool>>? predicate = null, Expression<Func<T, object>>? orderBy = null, bool ascending = true)
+    public virtual async Task<bool> AnyAsync(Expression<Func<T, bool>> expression)
+    {
+        return await _dbSet.AnyAsync(expression);
+    }
+
+    public virtual async Task<T?> FirstOrDefaultAsync(Expression<Func<T, bool>> expression)
+    {
+        return await _dbSet.FirstOrDefaultAsync(expression);
+    }
+
+    public virtual async Task<T?> SingleOrDefaultAsync(Expression<Func<T, bool>> expression)
+    {
+        return await _dbSet.SingleOrDefaultAsync(expression);
+    }
+
+    public virtual async Task<IEnumerable<T>> GetIncludingAsync(params Expression<Func<T, object>>[] includeProperties)
+    {
+        IQueryable<T> query = _dbSet;
+        foreach (var includeProperty in includeProperties)
+        {
+            query = query.Include(includeProperty);
+        }
+        return await query.ToListAsync();
+    }
+
+    public virtual async Task<IEnumerable<T>> GetIncludingAsync(Expression<Func<T, bool>>? predicate = null, params Expression<Func<T, object>>[] includeProperties)
+    {
+        IQueryable<T> query = _dbSet;
+        
+        foreach (var includeProperty in includeProperties)
+        {
+            query = query.Include(includeProperty);
+        }
+        
+        if (predicate != null)
+        {
+            query = query.Where(predicate);
+        }
+        
+        return await query.ToListAsync();
+    }
+
+    public virtual async Task<(IEnumerable<T> Items, int TotalCount)> GetPaginatedAsync(
+        int page,
+        int pageSize,
+        Expression<Func<T, bool>>? filter = null,
+        Func<IQueryable<T>, IOrderedQueryable<T>>? orderBy = null)
+    {
+        IQueryable<T> query = _dbSet;
+
+        if (filter != null)
+            query = query.Where(filter);
+
+        var totalCount = await query.CountAsync();
+
+        if (orderBy != null)
+            query = orderBy(query);
+
+        var items = await query
+            .Skip((page - 1) * pageSize)
+            .Take(pageSize)
+            .ToListAsync();
+
+        return (items, totalCount);
+    }
+
+    public virtual async Task<IEnumerable<T>> GetPagedAsync(
+        int page,
+        int pageSize,
+        Expression<Func<T, bool>>? predicate = null,
+        Expression<Func<T, object>>? orderBy = null,
+        bool ascending = true)
     {
         var query = _dbSet.AsQueryable();
 
@@ -112,23 +179,6 @@ public class Repository<T> : IRepository<T> where T : class
             .Skip((page - 1) * pageSize)
             .Take(pageSize)
             .ToListAsync();
-    }
-
-    public virtual async Task<IEnumerable<T>> GetIncludingAsync(Expression<Func<T, bool>>? predicate = null, params Expression<Func<T, object>>[] includeProperties)
-    {
-        var query = _dbSet.AsQueryable();
-
-        foreach (var includeProperty in includeProperties)
-        {
-            query = query.Include(includeProperty);
-        }
-
-        if (predicate != null)
-        {
-            query = query.Where(predicate);
-        }
-
-        return await query.ToListAsync();
     }
 
     public virtual async Task<T?> GetFirstIncludingAsync(Expression<Func<T, bool>> predicate, params Expression<Func<T, object>>[] includeProperties)

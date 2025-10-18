@@ -8,35 +8,40 @@ using Microsoft.Extensions.Logging;
 using Microsoft.AspNetCore.Http;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
+using DocHub.Infrastructure.Data;
+using Syncfusion.DocIO.DLS;
+using Syncfusion.DocIO;
+using DocumentFormat.OpenXml.Packaging;
+using DocumentFormat.OpenXml.Wordprocessing;
 
 namespace DocHub.Application.Services;
 
 public class FileManagementService : IFileManagementService
 {
-    private readonly IRepository<FileReference> _fileRepository;
-    private readonly IRepository<DocumentTemplate> _templateRepository;
-    private readonly IRepository<Signature> _signatureRepository;
-    private readonly IRepository<ExcelUpload> _excelRepository;
-    private readonly IRepository<User> _userRepository;
+    private readonly IFileReferenceRepository _fileRepository;
+    private readonly IDocumentTemplateRepository _templateRepository;
+    private readonly ISignatureRepository _signatureRepository;
+    private readonly IExcelUploadRepository _excelRepository;
+    private readonly IUserRepository _userRepository;
+    private readonly DocHubDbContext _context;
     private readonly ILogger<FileManagementService> _logger;
-    private readonly IDbContext _dbContext;
 
     public FileManagementService(
-        IRepository<FileReference> fileRepository,
-        IRepository<DocumentTemplate> templateRepository,
-        IRepository<Signature> signatureRepository,
-        IRepository<ExcelUpload> excelRepository,
-        IRepository<User> userRepository,
-        ILogger<FileManagementService> logger,
-        IDbContext dbContext)
+        IFileReferenceRepository fileRepository,
+        IDocumentTemplateRepository templateRepository,
+        ISignatureRepository signatureRepository,
+        IExcelUploadRepository excelRepository,
+        IUserRepository userRepository,
+        DocHubDbContext context,
+        ILogger<FileManagementService> logger)
     {
         _fileRepository = fileRepository;
         _templateRepository = templateRepository;
         _signatureRepository = signatureRepository;
         _excelRepository = excelRepository;
         _userRepository = userRepository;
+        _context = context;
         _logger = logger;
-        _dbContext = dbContext;
     }
 
     public async Task<FileReferenceDto> UploadFileAsync(UploadFileRequest request, string userId)
@@ -96,6 +101,7 @@ public class FileManagementService : IFileManagementService
                 MimeType = request.File.ContentType,
                 Category = request.Category,
                 SubCategory = request.SubCategory,
+                Description = request.Description,
                 UploadedBy = userGuid,
                 ExpiresAt = request.ExpiresAt,
                 IsTemporary = request.IsTemporary,
@@ -105,7 +111,7 @@ public class FileManagementService : IFileManagementService
             };
 
             await _fileRepository.AddAsync(fileReference);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Uploaded file {FileName} by user {UserId}", request.File.FileName, userId);
 
@@ -162,7 +168,7 @@ public class FileManagementService : IFileManagementService
             }
 
             await _fileRepository.UpdateAsync(fileReference);
-            await _dbContext.SaveChangesAsync();
+            // Repository methods handle saving automatically
 
             _logger.LogInformation("Deleted file {FileId} by user {UserId}", fileId, userId);
         }
@@ -229,23 +235,73 @@ public class FileManagementService : IFileManagementService
 
             var fileReference = await UploadFileAsync(fileRequest, userId);
 
+            // Extract placeholders from the uploaded Word document
+            var fileEntity = await _fileRepository.GetByIdAsync(fileReference.Id);
+            if (fileEntity == null)
+            {
+                throw new ArgumentException("File reference not found");
+            }
+            var extractedPlaceholders = await ExtractPlaceholdersFromUploadedFile(fileEntity);
+            var placeholdersString = string.Join(",", extractedPlaceholders);
+
             // Create document template
             var template = new DocumentTemplate
             {
                 Name = request.Name,
                 Type = request.Type,
+                Category = request.Type, // Use type as category
+                TabId = request.TabId, // Associate with specific tab
                 FileId = fileReference.Id,
-                Placeholders = request.Placeholders,
+                FileName = fileReference.FileName, // Set the actual file name
+                Placeholders = placeholdersString,
                 CreatedAt = DateTime.UtcNow,
                 UpdatedAt = DateTime.UtcNow
             };
 
-            await _templateRepository.AddAsync(template);
-            await _dbContext.SaveChangesAsync();
+            _logger.LogInformation("🔍 [TEMPLATE-UPLOAD] Creating template with ID: {TemplateId}", template.Id);
+            _logger.LogInformation("🔍 [TEMPLATE-UPLOAD] Template details - Name: {Name}, Type: {Type}, TabId: '{TabId}', FileId: {FileId}, Placeholders: {Placeholders}", 
+                template.Name, template.Type, template.TabId ?? "NULL", template.FileId, template.Placeholders);
+            
+            // Use execution strategy to ensure data consistency with retry logic
+            var strategy = _context.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
+            {
+                using var transaction = await _context.Database.BeginTransactionAsync();
+                try
+                {
+                    await _templateRepository.AddAsync(template);
+                    await _context.SaveChangesAsync(); // Save to database
+                    await transaction.CommitAsync(); // Commit the transaction
 
-            _logger.LogInformation("Uploaded template {Name} by user {UserId}", request.Name, userId);
+                    _logger.LogInformation("✅ [TEMPLATE-UPLOAD] Template saved to database: {Name} (ID: {TemplateId}) by user {UserId}", 
+                        request.Name, template.Id, userId);
 
-            return await GetTemplateAsync(template.Id);
+                    // Verify the template was actually saved by checking the database
+                    var savedTemplate = await _templateRepository.GetByIdAsync(template.Id);
+                    if (savedTemplate != null)
+                    {
+                        _logger.LogInformation("✅ [TEMPLATE-UPLOAD] Template verification successful - found in database: {Name} (ID: {TemplateId})", 
+                            savedTemplate.Name, savedTemplate.Id);
+                    }
+                    else
+                    {
+                        _logger.LogError("❌ [TEMPLATE-UPLOAD] Template verification failed - not found in database: {Name} (ID: {TemplateId})", 
+                            template.Name, template.Id);
+                        throw new InvalidOperationException("Template was not properly saved to database");
+                    }
+
+                    // Return the template directly instead of querying the database again
+                    // This avoids potential race conditions or context issues
+                    _logger.LogInformation("🔍 [TEMPLATE-UPLOAD] Returning template directly: {Name} (ID: {TemplateId})", 
+                        template.Name, template.Id);
+                    return MapToDocumentTemplateDto(template);
+                }
+                catch
+                {
+                    await transaction.RollbackAsync();
+                    throw;
+                }
+            });
         }
         catch (Exception ex)
         {
@@ -254,15 +310,40 @@ public class FileManagementService : IFileManagementService
         }
     }
 
-    public async Task<IEnumerable<DocumentTemplateDto>> GetTemplatesAsync()
+    public async Task<IEnumerable<DocumentTemplateDto>> GetTemplatesAsync(string? tabId = null)
     {
         try
         {
-            var templates = await _templateRepository.GetIncludingAsync(
-                t => t.IsActive,
-                t => t.File
-            );
+            _logger.LogInformation("🔍 [GET-TEMPLATES] Fetching templates for TabId: {TabId}", tabId ?? "All");
+            
+            // Filter by TabId if provided
+            IEnumerable<DocumentTemplate> templates;
+            if (!string.IsNullOrEmpty(tabId))
+            {
+                _logger.LogInformation("🔍 [GET-TEMPLATES] Filtering templates by TabId: {TabId}", tabId);
+                templates = await _templateRepository.GetIncludingAsync(
+                    t => t.IsActive && t.TabId == tabId,
+                    t => t.File
+                );
+            }
+            else
+            {
+                _logger.LogInformation("🔍 [GET-TEMPLATES] No TabId filter, returning all active templates");
+                templates = await _templateRepository.GetIncludingAsync(
+                    t => t.IsActive,
+                    t => t.File
+                );
+            }
 
+            _logger.LogInformation("✅ [GET-TEMPLATES] Found {Count} templates", templates.Count());
+            
+            // Log detailed template info for debugging
+            foreach (var template in templates)
+            {
+                _logger.LogInformation("📄 [TEMPLATE-DEBUG] Template: '{Name}' (ID: {Id}), TabId: '{TabId}', Type: '{Type}', Category: '{Category}'", 
+                    template.Name, template.Id, template.TabId ?? "NULL", template.Type, template.Category);
+            }
+            
             return templates.Select(MapToDocumentTemplateDto);
         }
         catch (Exception ex)
@@ -276,16 +357,32 @@ public class FileManagementService : IFileManagementService
     {
         try
         {
-        var template = await _templateRepository.GetFirstIncludingAsync(
-            t => t.Id == id,
-            t => t.File
-        );
+            _logger.LogInformation("🔍 [TEMPLATE-GET] Looking for template with ID: {TemplateId}", id);
+            
+            var template = await _templateRepository.GetFirstIncludingAsync(
+                t => t.Id == id,
+                t => t.File
+            );
 
             if (template == null)
             {
+                _logger.LogWarning("❌ [TEMPLATE-GET] Template not found with ID: {TemplateId}", id);
+                
+                // Let's check if there are any templates at all
+                var allTemplates = await _templateRepository.GetAllAsync();
+                _logger.LogInformation("🔍 [TEMPLATE-GET] Total templates in database: {Count}", allTemplates.Count());
+                
+                if (allTemplates.Any())
+                {
+                    var latestTemplate = allTemplates.OrderByDescending(t => t.CreatedAt).First();
+                    _logger.LogInformation("🔍 [TEMPLATE-GET] Latest template ID: {LatestId}, Created: {CreatedAt}", 
+                        latestTemplate.Id, latestTemplate.CreatedAt);
+                }
+                
                 throw new ArgumentException("Template not found");
             }
 
+            _logger.LogInformation("✅ [TEMPLATE-GET] Found template: {TemplateName} (ID: {TemplateId})", template.Name, template.Id);
             return MapToDocumentTemplateDto(template);
         }
         catch (Exception ex)
@@ -305,12 +402,27 @@ public class FileManagementService : IFileManagementService
                 throw new ArgumentException("Template not found");
             }
 
-            // Soft delete
+            // Get the associated file reference
+            var fileReference = await _fileRepository.GetByIdAsync(template.FileId);
+            if (fileReference != null)
+            {
+                // Delete the physical file from disk
+                if (File.Exists(fileReference.FilePath))
+                {
+                    File.Delete(fileReference.FilePath);
+                    _logger.LogInformation("Deleted physical file {FilePath} for template {Id}", fileReference.FilePath, id);
+                }
+
+                // Soft delete the file reference
+                fileReference.IsActive = false;
+                await _fileRepository.UpdateAsync(fileReference);
+            }
+
+            // Soft delete the template
             template.IsActive = false;
             template.UpdatedAt = DateTime.UtcNow;
-
             await _templateRepository.UpdateAsync(template);
-            await _dbContext.SaveChangesAsync();
+            await _context.SaveChangesAsync(); // Save to database
 
             _logger.LogInformation("Deleted template {Id} by user {UserId}", id, userId);
         }
@@ -327,17 +439,221 @@ public class FileManagementService : IFileManagementService
         {
             var template = await GetTemplateAsync(templateId);
             
-            if (string.IsNullOrEmpty(template.Placeholders))
+            // If placeholders are already stored, return them
+            if (!string.IsNullOrEmpty(template.Placeholders))
             {
-                return new List<string>();
+                return template.Placeholders.Split(',').Select(p => p.Trim()).Where(p => !string.IsNullOrEmpty(p));
             }
 
-            var placeholders = JsonSerializer.Deserialize<List<string>>(template.Placeholders);
-            return placeholders ?? new List<string>();
+            // Extract placeholders from the Word document
+            var templateEntity = await _templateRepository.GetByIdAsync(templateId);
+            if (templateEntity == null)
+            {
+                throw new ArgumentException("Template not found");
+            }
+            return await ExtractPlaceholdersFromWordDocument(templateEntity);
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error extracting placeholders from template {TemplateId}", templateId);
+            _logger.LogError(ex, "Error extracting placeholders for template {TemplateId}", templateId);
+            throw;
+        }
+    }
+
+    private async Task<IEnumerable<string>> ExtractPlaceholdersFromWordDocument(DocumentTemplate template)
+    {
+        try
+        {
+            var templateBytes = await ReadTemplateFile(template);
+            var placeholders = new List<string>();
+
+            using var templateStream = new MemoryStream(templateBytes);
+            using var wordDoc = new WordDocument(templateStream, FormatType.Docx);
+
+            _logger.LogInformation("🔍 [PLACEHOLDER-EXTRACTION] Starting placeholder extraction from Word document");
+
+            // Extract placeholders from Rich Content Controls
+            foreach (WSection section in wordDoc.Sections)
+            {
+                foreach (WParagraph paragraph in section.Paragraphs)
+                {
+                    foreach (var item in paragraph.ChildEntities)
+                    {
+                        if (item is InlineContentControl inlineControl)
+                        {
+                            var tagName = inlineControl.ContentControlProperties?.Tag;
+                            if (!string.IsNullOrEmpty(tagName) && !placeholders.Contains(tagName))
+                            {
+                                placeholders.Add(tagName);
+                                _logger.LogInformation("🔍 [PLACEHOLDER-EXTRACTION] Found InlineContentControl placeholder: {TagName}", tagName);
+                            }
+                        }
+                        else if (item is BlockContentControl blockControl)
+                        {
+                            var tagName = blockControl.ContentControlProperties?.Tag;
+                            if (!string.IsNullOrEmpty(tagName) && !placeholders.Contains(tagName))
+                            {
+                                placeholders.Add(tagName);
+                                _logger.LogInformation("🔍 [PLACEHOLDER-EXTRACTION] Found BlockContentControl placeholder: {TagName}", tagName);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Also check for SDT elements using OpenXML approach
+            var sdtPlaceholders = ExtractPlaceholdersFromOpenXML(templateBytes);
+            foreach (var placeholder in sdtPlaceholders)
+            {
+                if (!placeholders.Contains(placeholder))
+                {
+                    placeholders.Add(placeholder);
+                    _logger.LogInformation("🔍 [PLACEHOLDER-EXTRACTION] Found SDT placeholder: {Placeholder}", placeholder);
+                }
+            }
+
+            _logger.LogInformation("✅ [PLACEHOLDER-EXTRACTION] Extracted {Count} placeholders: {Placeholders}", 
+                placeholders.Count, string.Join(", ", placeholders));
+
+            return placeholders;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error extracting placeholders from Word document for template {TemplateId}", template.Id);
+            return new List<string>();
+        }
+    }
+
+    private IEnumerable<string> ExtractPlaceholdersFromOpenXML(byte[] documentBytes)
+    {
+        var placeholders = new List<string>();
+        
+        try
+        {
+            using var stream = new MemoryStream(documentBytes);
+            using var wordDocument = WordprocessingDocument.Open(stream, false);
+            
+            var sdtElements = wordDocument.MainDocumentPart?.Document?.Descendants<SdtElement>();
+            if (sdtElements != null)
+            {
+                foreach (var sdtElement in sdtElements)
+                {
+                    var tag = sdtElement.SdtProperties?.GetFirstChild<Tag>()?.Val?.Value;
+                    if (!string.IsNullOrEmpty(tag) && !placeholders.Contains(tag))
+                    {
+                        placeholders.Add(tag);
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "Error extracting placeholders using OpenXML approach");
+        }
+        
+        return placeholders;
+    }
+
+    private async Task<IEnumerable<string>> ExtractPlaceholdersFromUploadedFile(FileReference fileReference)
+    {
+        try
+        {
+            var fileBytes = await File.ReadAllBytesAsync(fileReference.FilePath);
+            var placeholders = new List<string>();
+
+            using var templateStream = new MemoryStream(fileBytes);
+            using var wordDoc = new WordDocument(templateStream, FormatType.Docx);
+
+            _logger.LogInformation("🔍 [TEMPLATE-UPLOAD] Extracting placeholders from uploaded file: {FileName}", fileReference.FileName);
+
+            // Extract placeholders from Rich Content Controls
+            foreach (WSection section in wordDoc.Sections)
+            {
+                foreach (WParagraph paragraph in section.Paragraphs)
+                {
+                    foreach (var item in paragraph.ChildEntities)
+                    {
+                        if (item is InlineContentControl inlineControl)
+                        {
+                            var tagName = inlineControl.ContentControlProperties?.Tag;
+                            if (!string.IsNullOrEmpty(tagName) && !placeholders.Contains(tagName))
+                            {
+                                placeholders.Add(tagName);
+                                _logger.LogInformation("🔍 [TEMPLATE-UPLOAD] Found InlineContentControl placeholder: {TagName}", tagName);
+                            }
+                        }
+                        else if (item is BlockContentControl blockControl)
+                        {
+                            var tagName = blockControl.ContentControlProperties?.Tag;
+                            if (!string.IsNullOrEmpty(tagName) && !placeholders.Contains(tagName))
+                            {
+                                placeholders.Add(tagName);
+                                _logger.LogInformation("🔍 [TEMPLATE-UPLOAD] Found BlockContentControl placeholder: {TagName}", tagName);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Also check for SDT elements using OpenXML approach
+            var sdtPlaceholders = ExtractPlaceholdersFromOpenXML(fileBytes);
+            foreach (var placeholder in sdtPlaceholders)
+            {
+                if (!placeholders.Contains(placeholder))
+                {
+                    placeholders.Add(placeholder);
+                    _logger.LogInformation("🔍 [TEMPLATE-UPLOAD] Found SDT placeholder: {Placeholder}", placeholder);
+                }
+            }
+
+            _logger.LogInformation("✅ [TEMPLATE-UPLOAD] Extracted {Count} placeholders: {Placeholders}", 
+                placeholders.Count, string.Join(", ", placeholders));
+
+            return placeholders;
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error extracting placeholders from uploaded file: {FileName}", fileReference.FileName);
+            return new List<string>();
+        }
+    }
+
+    private async Task<byte[]> ReadTemplateFile(DocumentTemplate template)
+    {
+        try
+        {
+            // Try to read from the file path if it's available
+            if (template.File != null && !string.IsNullOrEmpty(template.File.FilePath) && File.Exists(template.File.FilePath))
+            {
+                return await File.ReadAllBytesAsync(template.File.FilePath);
+            }
+
+            // If the file reference is not loaded, try to construct the path
+            var uploadsPath = Path.Combine(Directory.GetCurrentDirectory(), "uploads", "template");
+            
+            // Try different file naming patterns
+            var possibleFileNames = new[]
+            {
+                $"{template.FileId}.docx",
+                $"{template.FileId}.doc",
+                template.File?.FileName ?? $"{template.Name}.docx",
+                template.File?.FileName ?? $"{template.Name}.doc"
+            };
+
+            foreach (var fileName in possibleFileNames)
+            {
+                var filePath = Path.Combine(uploadsPath, fileName);
+                if (File.Exists(filePath))
+                {
+                    return await File.ReadAllBytesAsync(filePath);
+                }
+            }
+
+            throw new FileNotFoundException($"Template file not found for template: {template.Id}");
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Error reading template file: {TemplateId}", template.Id);
             throw;
         }
     }
@@ -351,7 +667,9 @@ public class FileManagementService : IFileManagementService
             {
                 File = request.File,
                 Category = "signature",
-                Metadata = JsonSerializer.Serialize(new { Description = request.Description })
+                Metadata = JsonSerializer.Serialize(new { Description = request.Description }),
+                IsTemporary = true,
+                ExpiresAt = DateTime.UtcNow.AddDays(7) // Auto-delete after 7 days
             };
 
             var fileReference = await UploadFileAsync(fileRequest, userId);
@@ -366,12 +684,28 @@ public class FileManagementService : IFileManagementService
                 UpdatedAt = DateTime.UtcNow
             };
 
-            await _signatureRepository.AddAsync(signature);
-            await _dbContext.SaveChangesAsync();
+            // Use execution strategy to ensure data consistency with retry logic
+            var strategy = _context.Database.CreateExecutionStrategy();
+            return await strategy.ExecuteAsync(async () =>
+            {
+                using var transaction = await _context.Database.BeginTransactionAsync();
+                try
+                {
+                    await _signatureRepository.AddAsync(signature);
+                    await _context.SaveChangesAsync(); // Save to database
+                    await transaction.CommitAsync(); // Commit the transaction
 
-            _logger.LogInformation("Uploaded signature {Name} by user {UserId}", request.Name, userId);
+                    _logger.LogInformation("📝 [SIGNATURE-UPLOAD] Uploaded signature {Name} by user {UserId} - will auto-delete on {ExpiryDate}", 
+                        request.Name, userId, fileReference.ExpiresAt?.ToString("yyyy-MM-dd HH:mm:ss UTC"));
 
-            return await GetSignatureAsync(signature.Id);
+                    return await GetSignatureAsync(signature.Id);
+                }
+                catch
+                {
+                    await transaction.RollbackAsync();
+                    throw;
+                }
+            });
         }
         catch (Exception ex)
         {
@@ -431,12 +765,27 @@ public class FileManagementService : IFileManagementService
                 throw new ArgumentException("Signature not found");
             }
 
-            // Soft delete
+            // Get the associated file reference
+            var fileReference = await _fileRepository.GetByIdAsync(signature.FileId);
+            if (fileReference != null)
+            {
+                // Delete the physical file from disk
+                if (File.Exists(fileReference.FilePath))
+                {
+                    File.Delete(fileReference.FilePath);
+                    _logger.LogInformation("Deleted physical file {FilePath} for signature {Id}", fileReference.FilePath, id);
+                }
+
+                // Soft delete the file reference
+                fileReference.IsActive = false;
+                await _fileRepository.UpdateAsync(fileReference);
+            }
+
+            // Soft delete the signature
             signature.IsActive = false;
             signature.UpdatedAt = DateTime.UtcNow;
-
             await _signatureRepository.UpdateAsync(signature);
-            await _dbContext.SaveChangesAsync();
+            await _context.SaveChangesAsync(); // Save to database
 
             _logger.LogInformation("Deleted signature {Id} by user {UserId}", id, userId);
         }
@@ -472,13 +821,24 @@ public class FileManagementService : IFileManagementService
                 UpdatedAt = DateTime.UtcNow
             };
 
-            await _excelRepository.AddAsync(excelUpload);
-            await _dbContext.SaveChangesAsync();
+            // Use a transaction to ensure data consistency
+            using var transaction = await _context.Database.BeginTransactionAsync();
+            try
+            {
+                await _excelRepository.AddAsync(excelUpload);
+                await _context.SaveChangesAsync(); // Save to database
+                await transaction.CommitAsync(); // Commit the transaction
 
-            _logger.LogInformation("Uploaded Excel file for letter type {LetterTypeId} by user {UserId}", 
-                request.LetterTypeDefinitionId, userId);
+                _logger.LogInformation("Uploaded Excel file for letter type {LetterTypeId} by user {UserId}", 
+                    request.LetterTypeDefinitionId, userId);
 
-            return MapToExcelUploadDto(excelUpload);
+                return MapToExcelUploadDto(excelUpload);
+            }
+            catch
+            {
+                await transaction.RollbackAsync();
+                throw;
+            }
         }
         catch (Exception ex)
         {
@@ -582,6 +942,7 @@ public class FileManagementService : IFileManagementService
                 "signature" => new[] { ".png", ".jpg", ".jpeg", ".gif", ".bmp" },
                 "excel" => new[] { ".xlsx", ".xls", ".csv" },
                 "document" => new[] { ".pdf", ".docx", ".doc" },
+                "generated-document" => new[] { ".pdf", ".docx", ".doc" },
                 _ => new[] { ".txt" }
             };
 
@@ -642,6 +1003,7 @@ public class FileManagementService : IFileManagementService
             Id = template.Id,
             Name = template.Name,
             Type = template.Type,
+            TabId = template.TabId,
             FileId = template.FileId,
             FileName = template.File?.FileName ?? string.Empty,
             Placeholders = template.Placeholders,
@@ -687,5 +1049,149 @@ public class FileManagementService : IFileManagementService
             CreatedAt = upload.CreatedAt,
             UpdatedAt = upload.UpdatedAt
         };
+    }
+
+    public async Task CleanupExpiredSignaturesAsync()
+    {
+        try
+        {
+            var now = DateTime.UtcNow;
+            
+            // Find signatures with expired files
+            var expiredSignatures = await _signatureRepository.GetIncludingAsync(
+                s => s.IsActive && s.File.ExpiresAt.HasValue && s.File.ExpiresAt.Value <= now,
+                s => s.File
+            );
+
+            if (!expiredSignatures.Any())
+            {
+                _logger.LogDebug("🧹 [SIGNATURE-CLEANUP] No expired signatures found");
+                return;
+            }
+
+            _logger.LogInformation("🧹 [SIGNATURE-CLEANUP] Found {Count} expired signatures to clean up", expiredSignatures.Count());
+
+            foreach (var signature in expiredSignatures)
+            {
+                try
+                {
+                    // Soft delete the signature
+                    signature.IsActive = false;
+                    signature.UpdatedAt = DateTime.UtcNow;
+                    await _signatureRepository.UpdateAsync(signature);
+
+                    // Soft delete the associated file
+                    var file = signature.File;
+                    file.IsActive = false;
+                    file.ExpiresAt = DateTime.UtcNow; // Mark as expired
+                    await _fileRepository.UpdateAsync(file);
+
+                    // Delete the physical file
+                    if (File.Exists(file.FilePath))
+                    {
+                        File.Delete(file.FilePath);
+                        _logger.LogInformation("🗑️ [SIGNATURE-CLEANUP] Deleted physical file: {FilePath}", file.FilePath);
+                    }
+
+                    _logger.LogInformation("✅ [SIGNATURE-CLEANUP] Cleaned up expired signature: {SignatureName} (ID: {SignatureId})", 
+                        signature.Name, signature.Id);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "❌ [SIGNATURE-CLEANUP] Error cleaning up signature {SignatureId}: {SignatureName}", 
+                        signature.Id, signature.Name);
+                }
+            }
+
+            _logger.LogInformation("🎉 [SIGNATURE-CLEANUP] Successfully cleaned up {Count} expired signatures", expiredSignatures.Count());
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [SIGNATURE-CLEANUP] Error during signature cleanup process");
+        }
+    }
+
+    public async Task CleanupOldExcelUploadsAsync(TimeSpan maxAge)
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow - maxAge;
+            var root = Path.Combine("uploads", "excel");
+            if (!Directory.Exists(root)) return;
+
+            await Task.Run(() =>
+            {
+                var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories);
+                foreach (var file in files)
+                {
+                    var info = new FileInfo(file);
+                    if (info.CreationTimeUtc <= cutoff || info.LastWriteTimeUtc <= cutoff)
+                    {
+                        try { File.Delete(file); _logger.LogInformation("🗑️ [CLEANUP] Deleted old excel file: {Path}", file); }
+                        catch (Exception ex) { _logger.LogWarning(ex, "⚠️ [CLEANUP] Failed to delete excel file: {Path}", file); }
+                    }
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [CLEANUP] Error during excel uploads cleanup");
+        }
+    }
+
+    public async Task CleanupOldGeneratedDocumentsAsync(TimeSpan maxAge)
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow - maxAge;
+            var root = Path.Combine("uploads", "generated");
+            if (!Directory.Exists(root)) return;
+
+            await Task.Run(() =>
+            {
+                var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories);
+                foreach (var file in files)
+                {
+                    var info = new FileInfo(file);
+                    if (info.CreationTimeUtc <= cutoff || info.LastWriteTimeUtc <= cutoff)
+                    {
+                        try { File.Delete(file); _logger.LogInformation("🗑️ [CLEANUP] Deleted old generated file: {Path}", file); }
+                        catch (Exception ex) { _logger.LogWarning(ex, "⚠️ [CLEANUP] Failed to delete generated file: {Path}", file); }
+                    }
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [CLEANUP] Error during generated documents cleanup");
+        }
+    }
+
+    public async Task CleanupOldDocumentFolderAsync(TimeSpan maxAge)
+    {
+        try
+        {
+            var cutoff = DateTime.UtcNow - maxAge;
+            var root = Path.Combine("uploads", "document");
+            if (!Directory.Exists(root)) return;
+
+            await Task.Run(() =>
+            {
+                var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories);
+                foreach (var file in files)
+                {
+                    var info = new FileInfo(file);
+                    if (info.CreationTimeUtc <= cutoff || info.LastWriteTimeUtc <= cutoff)
+                    {
+                        try { File.Delete(file); _logger.LogInformation("🗑️ [CLEANUP] Deleted old document file: {Path}", file); }
+                        catch (Exception ex) { _logger.LogWarning(ex, "⚠️ [CLEANUP] Failed to delete document file: {Path}", file); }
+                    }
+                }
+            });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [CLEANUP] Error during document folder cleanup");
+        }
     }
 }

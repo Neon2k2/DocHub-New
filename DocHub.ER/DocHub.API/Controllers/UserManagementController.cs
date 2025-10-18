@@ -205,7 +205,7 @@ public class UserManagementController : ControllerBase
 
     [HttpPost("{id}/reset-password")]
     [Authorize(Roles = "Admin")]
-    public async Task<ActionResult<ApiResponse<string>>> ResetUserPassword(Guid id, [FromBody] ResetPasswordRequest request)
+    public ActionResult<ApiResponse<string>> ResetUserPassword(Guid id, [FromBody] ResetPasswordRequest request)
     {
         try
         {

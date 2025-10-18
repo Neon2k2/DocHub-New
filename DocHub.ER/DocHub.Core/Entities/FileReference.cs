@@ -30,8 +30,21 @@ public class FileReference
     [MaxLength(50)]
     public string? SubCategory { get; set; }
 
+    [MaxLength(255)]
+    public string? Description { get; set; }
+
     [Required]
     public Guid UploadedBy { get; set; }
+
+    public Guid? UserId { get; set; }
+
+    [MaxLength(50)]
+    public string? FileType { get; set; }
+
+    public Guid? EntityId { get; set; }
+
+    [MaxLength(50)]
+    public string? EntityType { get; set; }
 
     public DateTime UploadedAt { get; set; } = DateTime.UtcNow;
 

@@ -4,7 +4,6 @@ using DocHub.Core.Interfaces;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Authorization;
 using System.Security.Claims;
-using Microsoft.EntityFrameworkCore;
 
 namespace DocHub.API.Controllers;
 
@@ -15,13 +14,11 @@ public class DashboardController : ControllerBase
 {
     private readonly IDashboardService _dashboardService;
     private readonly ILogger<DashboardController> _logger;
-    private readonly IDbContext _dbContext;
 
-    public DashboardController(IDashboardService dashboardService, ILogger<DashboardController> logger, IDbContext dbContext)
+    public DashboardController(IDashboardService dashboardService, ILogger<DashboardController> logger)
     {
         _dashboardService = dashboardService;
         _logger = logger;
-        _dbContext = dbContext;
     }
 
         [HttpGet("{module}/stats")]
@@ -62,44 +59,6 @@ public class DashboardController : ControllerBase
             }
         }
 
-        [HttpGet("debug-data")]
-        public async Task<ActionResult> GetDebugData()
-        {
-            try
-            {
-                var emailJobs = await _dbContext.EmailJobs
-                    .Select(ej => new { ej.Id, ej.Status, ej.CreatedAt, ej.RecipientEmail })
-                    .Take(10)
-                    .ToListAsync();
-                
-                var letterTypes = await _dbContext.LetterTypeDefinitions
-                    .Select(lt => new { lt.Id, lt.DisplayName, lt.IsActive })
-                    .ToListAsync();
-                
-                var documents = await _dbContext.GeneratedDocuments
-                    .Select(gd => new { gd.Id, gd.GeneratedAt })
-                    .Take(10)
-                    .ToListAsync();
-                
-                var totalEmailJobs = await _dbContext.EmailJobs.CountAsync();
-                var totalLetterTypes = await _dbContext.LetterTypeDefinitions.CountAsync();
-                var totalDocuments = await _dbContext.GeneratedDocuments.CountAsync();
-                
-                return Ok(new { 
-                    EmailJobs = emailJobs,
-                    LetterTypes = letterTypes,
-                    Documents = documents,
-                    EmailJobCount = totalEmailJobs,
-                    LetterTypeCount = totalLetterTypes,
-                    DocumentCount = totalDocuments,
-                    Message = "Direct database counts"
-                });
-            }
-            catch (Exception ex)
-            {
-                return StatusCode(500, new { error = ex.Message });
-            }
-        }
 
         [HttpGet("document-requests")]
         public async Task<ActionResult<ApiResponse<PaginatedResponse<DocumentRequestDto>>>> GetDocumentRequests(
@@ -177,5 +136,40 @@ public class DashboardController : ControllerBase
         });
         
         return allRequests.Count();
+    }
+
+    [HttpGet("email-activities")]
+    [AllowAnonymous] // Remove if you want to require auth
+    public async Task<IActionResult> GetRecentEmailActivities([FromQuery] string? status = null, [FromQuery] string? employee = null, [FromQuery] string? sentBy = null)
+    {
+        try
+        {
+            _logger.LogInformation("📊 [DASHBOARD-CONTROLLER] Getting recent email activities");
+            
+            // Get current user ID and role
+            var userId = User.FindFirst(ClaimTypes.NameIdentifier)?.Value ?? User.FindFirst("sub")?.Value ?? User.FindFirst("nameid")?.Value;
+            var isAdmin = User.IsInRole("Admin") || User.IsInRole("Administrator");
+            
+            // If anonymous access is allowed, pass null userId and true for isAdmin to get all activities
+            var activities = await _dashboardService.GetRecentEmailActivitiesAsync(userId, isAdmin, "ER");
+            
+            var result = activities.Select(e => new {
+                e.Id,
+                e.EmployeeName,
+                EmployeeEmail = e.EmployeeId,
+                e.Status,
+                CreatedAt = e.CreatedAt.ToString("o"),
+                e.ErrorMessage,
+                e.SendGridMessageId
+            }).ToList();
+            
+            _logger.LogInformation("✅ [DASHBOARD-CONTROLLER] Successfully retrieved {Count} email activities", result.Count);
+            return Ok(new { items = result });
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "❌ [DASHBOARD-CONTROLLER] Error getting recent email activities");
+            return StatusCode(500, new { error = "An error occurred while getting email activities" });
+        }
     }
 }

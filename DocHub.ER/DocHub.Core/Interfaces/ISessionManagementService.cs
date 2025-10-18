@@ -33,12 +33,6 @@ public interface ISessionManagementService
     Task<UserSessionDto?> GetSessionByTokenAsync(string sessionToken);
 
     // Refresh Token Management
-    Task<RefreshTokenDto> CreateRefreshTokenAsync(Guid userId, string token, DateTime expiresAt);
-    Task<bool> RevokeRefreshTokenAsync(Guid tokenId, string reason, string currentUserId);
-    Task<bool> RevokeAllUserRefreshTokensAsync(Guid userId, string reason, string currentUserId);
-    Task<bool> RevokeExpiredRefreshTokensAsync();
-    Task<RefreshTokenDto?> GetRefreshTokenAsync(string token);
-    Task<List<RefreshTokenDto>> GetUserRefreshTokensAsync(Guid userId, bool activeOnly = true);
 
     // Session Security
     Task<bool> IsSuspiciousActivityAsync(string ipAddress, Guid userId);
@@ -47,7 +41,6 @@ public interface ISessionManagementService
     Task<List<UserSessionDto>> GetSessionsByDeviceTypeAsync(string deviceType);
 
     // Session Cleanup
-    Task<bool> CleanupExpiredSessionsAsync();
     Task<bool> CleanupOldSessionsAsync(int daysOld = 30);
     Task<bool> CleanupInactiveSessionsAsync(int hoursInactive = 24);
 

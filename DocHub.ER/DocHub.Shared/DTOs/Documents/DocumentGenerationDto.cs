@@ -69,6 +69,7 @@ public class DocumentTemplateDto
     public Guid Id { get; set; }
     public string Name { get; set; } = string.Empty;
     public string Type { get; set; } = string.Empty;
+    public string? TabId { get; set; }
     public Guid FileId { get; set; }
     public string FileName { get; set; } = string.Empty;
     public string? Placeholders { get; set; }

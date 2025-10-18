@@ -16,7 +16,7 @@ public interface IFileManagementService
 
     // Template Management
     Task<DocumentTemplateDto> UploadTemplateAsync(UploadTemplateRequest request, string userId);
-    Task<IEnumerable<DocumentTemplateDto>> GetTemplatesAsync();
+    Task<IEnumerable<DocumentTemplateDto>> GetTemplatesAsync(string? tabId = null);
     Task<DocumentTemplateDto> GetTemplateAsync(Guid id);
     Task DeleteTemplateAsync(Guid id, string userId);
     Task<IEnumerable<string>> ExtractPlaceholdersAsync(Guid templateId);
@@ -36,4 +36,10 @@ public interface IFileManagementService
     Task<byte[]> ProcessFileAsync(Guid fileId, string processingOptions);
     Task<bool> ValidateFileAsync(IFormFile file, string category);
     Task<string> GenerateFileHashAsync(Stream fileStream);
+    
+    // Cleanup Operations
+    Task CleanupExpiredSignaturesAsync();
+    Task CleanupOldExcelUploadsAsync(TimeSpan maxAge);
+    Task CleanupOldGeneratedDocumentsAsync(TimeSpan maxAge);
+    Task CleanupOldDocumentFolderAsync(TimeSpan maxAge);
 }

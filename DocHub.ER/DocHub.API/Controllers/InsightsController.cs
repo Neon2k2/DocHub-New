@@ -60,39 +60,37 @@ public class InsightsController : ControllerBase
         }
     }
 
-    [HttpGet("{tabId}/analytics")]
-    public async Task<IActionResult> GetAnalytics(
-        string tabId,
-        [FromQuery] string timeRange = "30d",
-        [FromQuery] string metric = "all")
+    [HttpGet("{tabId}/tab-insights")]
+    public async Task<ActionResult<ApiResponse<object>>> GetTabInsights(string tabId)
     {
         try
         {
-            _logger.LogInformation("Getting analytics for tab: {TabId}, timeRange: {TimeRange}, metric: {Metric}", 
-                tabId, timeRange, metric);
-
-            var cacheKey = $"analytics:{tabId}:{timeRange}:{metric}";
-            
-            var result = await _cacheService.GetOrSetAsync(cacheKey, async () =>
+            if (!Guid.TryParse(tabId, out var tabGuid))
             {
-                var analytics = await _emailService.GetAnalyticsAsync(tabId, timeRange, metric);
-                return analytics;
-            }, TimeSpan.FromMinutes(15));
+                return BadRequest(ApiResponse<object>.ErrorResult("Invalid tab ID format"));
+            }
 
-            return Ok(new ApiResponse<object>
+            _logger.LogInformation("Getting tab insights for tab: {TabId}", tabId);
+
+            var cacheKey = $"tab_insights_{tabId}";
+            var cached = _cacheService.Get<object>(cacheKey);
+            if (cached != null)
             {
-                Success = true,
-                Data = result
-            });
+                Response.Headers["Cache-Control"] = "public, max-age=60";
+                return Ok(ApiResponse<object>.SuccessResult(cached));
+            }
+
+            // Get insights from EmailService
+            var result = await _emailService.GetTabInsightsAsync(tabId);
+            _cacheService.Set(cacheKey, result, TimeSpan.FromMinutes(2));
+            Response.Headers["Cache-Control"] = "public, max-age=60";
+            return Ok(ApiResponse<object>.SuccessResult(result));
         }
         catch (Exception ex)
         {
-            _logger.LogError(ex, "Error getting analytics for tab: {TabId}", tabId);
-            return StatusCode(500, new ApiResponse<object>
-            {
-                Success = false,
-                Error = new ApiError { Message = "Failed to get analytics" }
-            });
+            _logger.LogError(ex, "Error computing insights for tab {TabId}", tabId);
+            return StatusCode(500, ApiResponse<object>.ErrorResult("Failed to compute insights"));
         }
     }
+
 }

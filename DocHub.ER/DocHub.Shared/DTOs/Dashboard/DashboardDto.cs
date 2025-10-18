@@ -43,8 +43,44 @@ public class DashboardStatsDto
     [JsonPropertyName("totalRevenue")]
     public decimal TotalRevenue { get; set; }
 
+    // Email statistics
+    [JsonPropertyName("totalEmails")]
+    public int TotalEmails { get; set; }
+
+    [JsonPropertyName("pendingEmails")]
+    public int PendingEmails { get; set; }
+
+    [JsonPropertyName("deliveredEmails")]
+    public int DeliveredEmails { get; set; }
+
+    [JsonPropertyName("failedEmails")]
+    public int FailedEmails { get; set; }
+
+    // Document statistics
+    [JsonPropertyName("totalDocuments")]
+    public int TotalDocuments { get; set; }
+
     [JsonPropertyName("recentActivities")]
     public List<ActivityDto> RecentActivities { get; set; } = new();
+
+    // Data retention policy & current availability
+    [JsonPropertyName("excelRetentionHours")]
+    public int ExcelRetentionHours { get; set; }
+
+    [JsonPropertyName("generatedRetentionDays")]
+    public int GeneratedRetentionDays { get; set; }
+
+    [JsonPropertyName("documentRetentionDays")]
+    public int DocumentRetentionDays { get; set; }
+
+    [JsonPropertyName("excelAvailableCount")]
+    public int ExcelAvailableCount { get; set; }
+
+    [JsonPropertyName("generatedAvailableCount")]
+    public int GeneratedAvailableCount { get; set; }
+
+    [JsonPropertyName("documentsAvailableCount")]
+    public int DocumentsAvailableCount { get; set; }
 }
 
 public class ActivityDto
@@ -66,6 +102,12 @@ public class ActivityDto
 
     [JsonPropertyName("createdAt")]
     public DateTime CreatedAt { get; set; }
+
+    [JsonPropertyName("errorMessage")]
+    public string? ErrorMessage { get; set; }
+
+    [JsonPropertyName("sendGridMessageId")]
+    public string? SendGridMessageId { get; set; }
 }
 
 public class DocumentRequestDto

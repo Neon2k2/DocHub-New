@@ -37,6 +37,9 @@ public interface IUserManagementService
     Task<List<UserDto>> GetInactiveUsersAsync(int daysSinceLastLogin = 30);
     Task<List<UserDto>> GetUsersCreatedInDateRangeAsync(DateTime startDate, DateTime endDate);
 
+    // User Roles
+    Task<List<string>> GetUserRolesAsync(Guid userId);
+
     // Account Security
     Task<bool> LockUserAccountAsync(Guid userId, DateTime? lockUntil, string reason, string currentUserId);
     Task<bool> UnlockUserAccountAsync(Guid userId, string currentUserId);
@@ -55,5 +58,8 @@ public interface IUserManagementService
 
     // User Activity
     Task<List<AuditLog>> GetUserActivityAsync(Guid userId, int page = 1, int pageSize = 20);
+    
+    // Debug Operations
+    Task<List<UserDto>> GetAllUsersForDebugAsync();
     Task<bool> LogUserActivityAsync(Guid userId, string action, string details, string ipAddress, string userAgent);
 }
