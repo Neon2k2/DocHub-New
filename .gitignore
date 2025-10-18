@@ -60,6 +60,14 @@ logs/
 .env.development.local
 .env.test.local
 .env.production.local
+.env.*
+
+# Configuration files with secrets
+**/appsettings.Production.json
+**/appsettings.Development.json
+**/appsettings.*.json
+!**/appsettings.json
+!**/appsettings.Example.json
 
 # Build outputs
 build/
